@@ -1,0 +1,154 @@
+[33m[nodemon] 3.1.14[39m
+[33m[nodemon] to restart at any time, enter `rs`[39m
+[33m[nodemon] watching path(s): *.*[39m
+[33m[nodemon] watching extensions: js,mjs,cjs,json[39m
+[32m[nodemon] starting `node server.js`[39m
+◇ injected env (0) from .env // tip: ◈ secrets for agents [www.dotenvx.com]
+API key should be set when using the Gemini API.
+API key should be set when using the Gemini API.
+/Users/ankitsharma/.gemini/antigravity/scratch/whatsapp-ai-manager/backend/node_modules/path-to-regexp/dist/index.js:130
+                throw new PathError(`Unexpected ${value} at index ${index - 1}`, str);
+                ^
+
+PathError [TypeError]: Unexpected ( at index 16: /api/avatars/:id(*); visit https://git.new/pathToRegexpError for info
+    at consumeUntil (/Users/ankitsharma/.gemini/antigravity/scratch/whatsapp-ai-manager/backend/node_modules/path-to-regexp/dist/index.js:130:23)
+    at parse (/Users/ankitsharma/.gemini/antigravity/scratch/whatsapp-ai-manager/backend/node_modules/path-to-regexp/dist/index.js:140:26)
+    at process (/Users/ankitsharma/.gemini/antigravity/scratch/whatsapp-ai-manager/backend/node_modules/path-to-regexp/dist/index.js:263:56)
+    at pathToRegexp (/Users/ankitsharma/.gemini/antigravity/scratch/whatsapp-ai-manager/backend/node_modules/path-to-regexp/dist/index.js:274:5)
+    at Object.match (/Users/ankitsharma/.gemini/antigravity/scratch/whatsapp-ai-manager/backend/node_modules/path-to-regexp/dist/index.js:225:30)
+    at matcher (/Users/ankitsharma/.gemini/antigravity/scratch/whatsapp-ai-manager/backend/node_modules/router/lib/layer.js:86:23)
+    at new Layer (/Users/ankitsharma/.gemini/antigravity/scratch/whatsapp-ai-manager/backend/node_modules/router/lib/layer.js:93:62)
+    at router.route (/Users/ankitsharma/.gemini/antigravity/scratch/whatsapp-ai-manager/backend/node_modules/router/index.js:428:17)
+    at app.route (/Users/ankitsharma/.gemini/antigravity/scratch/whatsapp-ai-manager/backend/node_modules/express/lib/application.js:257:22)
+    at app.<computed> [as get] (/Users/ankitsharma/.gemini/antigravity/scratch/whatsapp-ai-manager/backend/node_modules/express/lib/application.js:478:22)
+    at Object.<anonymous> (/Users/ankitsharma/.gemini/antigravity/scratch/whatsapp-ai-manager/backend/server.js:91:5)
+    at Module._compile (node:internal/modules/cjs/loader:1831:14)
+    at Module._extensions..js (node:internal/modules/cjs/loader:1971:10)
+    at Module.load (node:internal/modules/cjs/loader:1552:32)
+    at Module._load (node:internal/modules/cjs/loader:1354:12)
+    at wrapModuleLoad (node:internal/modules/cjs/loader:255:19) {
+  originalPath: '/api/avatars/:id(*)'
+}
+
+Node.js v25.8.0
+[31m[nodemon] app crashed - waiting for file changes before starting...[39m
+[32m[nodemon] restarting due to changes...[39m
+[32m[nodemon] starting `node server.js`[39m
+◇ injected env (0) from .env // tip: ⌘ override existing { override: true }
+API key should be set when using the Gemini API.
+API key shoAPI key should be set when using the G
+✅ Server
+❌ Port 3001 is in use! Run: lsof 🖥️  Dashboard connected: ntJayG1QUErac9ZlAAAB
+🔌 Starting WhatsApp background connection...
+🔌 St[32m[nodemon] restarting due to changes...[39m
+[32m[nodemon] starting `node server.js`[39m
+[32m[nodemon] restarting due to changes...[39m
+[32m[nodemon] restarting due to changes...[39m
+[32m[nodemon] restarting due to changes...[39m
+[32m[nodemon] restarting due to changes...[39m
+[32m[nodemon] restarting due to changes...[39m
+[32m[nodemon] restarting due to changes...[39m
+[32m[nodemon] restarting due to changes...[39m
+[32m[nodemon] starting `node server.js`[39m
+[32m[nodemon] restarting due to changes...[39m
+[32m[nodemon] restarting due to changes...[39m
+[32m[nodemon] restarting due to changes...[39m
+[32m[nodemon] restarting due to changes...[39m
+[32m[nodemon] restarting due to changes...[39m
+[32m[nodemon] restarting due to changes...[39m
+[32m[nodemon] starting `node server.js`[39m
+[32m[nodemon] restarting due to changes...[39m
+[32m[nodemon] starting `node server.js`[39m
+[32m[nodemon] restarting due to changes...[39m
+[32m[nodemon] restarting due to changes...[39m
+[32m[nodemon] starting `node server.js`[39m
+[32m[nodemon] restarting due to changes...[39m
+[32m[nodemon] restarting due to changes...[39m
+[32m[nodemon] starting `node server.js`[39m
+[32m[nodemon] restarting due to changes...[39m
+[32m[nodemon] starting `node server.js`[39m
+◇ injected env (0) from .env // tip: ◈ secrets for agents [www.dotenvx.com]
+API key should be set when using the Gemini API.
+API key should be set when using the Gemini API.
+
+✅ Server listening on http://localhost:3001
+🔌 Starting WhatsApp background connection...
+🔌 Starting WhatsApp background connection (Attempt 1)...
+🧹 Removing stale lock: /Users/ankitsharma/.gemini/antigravity/scratch/whatsapp-ai-manager/backend/.wwebjs_auth/session/Default/LOCK
+🧹 Purging corrupted directory: Service Worker
+🧹 Purging corrupted directory: IndexedDB
+🖥️  Dashboard connected: ytPsEAxjFSiu8hTaAAAB
+🚀 Launching Puppeteer...
+[32m[nodemon] restarting due to changes...[39m
+[32m[nodemon] restarting due to changes...[39m
+[32m[nodemon] starting `node server.js`[39m
+◇ injected env (0) from .env // tip: ⌘ enable debugging { debug: true }
+API key should be set when using the Gemini API.
+API key should be set when using the Gemini API.
+
+✅ Server listening on http://localhost:3001
+🖥️  Dashboard connected: -jXhvjXxyhAlLKRiAAAB
+🔌 Starting WhatsApp background connection...
+🔌 Starting WhatsApp background connection (Attempt 1)...
+🧹 Removing stale lock: /Users/ankitsharma/.gemini/antigravity/scratch/whatsapp-ai-manager/backend/.wwebjs_auth/session/Default/LOCK
+🖥️  Dashboard disconnected: -jXhvjXxyhAlLKRiAAAB
+🖥️  Dashboard connected: w3NxVUOhivYASmtsAAAE
+🚀 Launching Puppeteer...
+📱 QR Code ready — open Setup tab to scan!
+🖥️  Dashboard connected: Y0nj3MsSQUhQYUleAAAH
+[32m[nodemon] restarting due to changes...[39m
+[32m[nodemon] restarting due to changes...[39m
+[32m[nodemon] starting `node server.js`[39m
+◇ injected env (0) from .env // tip: ⌘ suppress logs { quiet: true }
+API key should be set when using the Gemini API.
+API key should be set when using the Gemini API.
+
+❌ Port 3001 is in use! Run: lsof -t -i:3001 | xargs kill -9
+
+[31m[nodemon] app crashed - waiting for file changes before starting...[39m
+/localhost:3001
+🖥️  Dashboard connected: 4_QJzgYgk3pFFYG8AAAB
+🔌 Starting WhatsApp background connection...
+🔌 Starting WhatsApp background connection (Attempt 1)...
+🧹 Removing stale lock: /Users/ankitsharma/.gemini/antigravity/scratch/whatsapp-ai-manager/backend/.wwebjs_auth/session/Default/LOCK
+🧹 Purging corrupted directory: Service Worker
+🧹 Purging corrupted directory: IndexedDB
+🚀 Launching Puppeteer...
+❌ Client init failed: Protocol error (Runtime.callFunctionOn): Execution context was destroyed.
+🔄 Retrying due to protocol/timeout error...
+🔌 Starting WhatsApp background connection (Attempt 2)...
+🧹 Removing stale lock: /Users/ankitsharma/.gemini/antigravity/scratch/whatsapp-ai-manager/backend/.wwebjs_auth/session/Default/LOCK
+🧹 Purging corrupted directory: Service Worker
+🧹 Purging corrupted directory: IndexedDB
+🚀 Launching Puppeteer...
+🖥️  Dashboard disconnected: 4_QJzgYgk3pFFYG8AAAB
+🖥️  Dashboard connected: cHfGCeKvfpBUhZnsAAAE
+📱 QR Code ready — open Setup tab to scan!
+🖥️  Dashboard connected: OESxhKOAp6NQGCEuAAAH
+🖥️  Dashboard disconnected: cHfGCeKvfpBUhZnsAAAE
+🖥️  Dashboard connected: n96ESP9gsp9VcoVvAAAK
+🖥️  Dashboard disconnected: n96ESP9gsp9VcoVvAAAK
+🖥️  Dashboard connected: VUStI-YliAi4SSJlAAAN
+🖥️  Dashboard disconnected: OESxhKOAp6NQGCEuAAAH
+🖥️  Dashboard disconnected: VUStI-YliAi4SSJlAAAN
+🖥️  Dashboard connected: 08GYeVdvQWf7QFEaAAAQ
+📱 QR Code ready — open Setup tab to scan!
+🖥️  Dashboard connected: S1Q7nvVIIwWz1i6mAAAT
+🖥️  Dashboard disconnected: 08GYeVdvQWf7QFEaAAAQ
+🖥️  Dashboard connected: -2EPmacQZaWar6J4AAAW
+🖥️  Dashboard disconnected: -2EPmacQZaWar6J4AAAW
+🖥️  Dashboard connected: o1WksE_QxLlacQtxAAAZ
+🖥️  Dashboard disconnected: S1Q7nvVIIwWz1i6mAAAT
+🖥️  Dashboard connected: _xd7vu78xQpWTPFwAAAc
+🔐 Authenticated via saved session.
+🔐 Authenticated via saved session.
+🔐 Authenticated via saved session.
+✅ WhatsApp READY. Starting Lazy Chat Sync...
+📋 First 50 chats fetched via Lazy Sync.
+🖼️  Sequentially fetching avatars for 50 chats...
+🔄 Total chats available: 503. Continuing background sync...
+🖼️  Avatar sync complete.
+🖥️  Dashboard disconnected: _xd7vu78xQpWTPFwAAAc
+🖥️  Dashboard connected: UkhErO_goUq5gX9hAAAf
+🖥️  Dashboard disconnected: o1WksE_QxLlacQtxAAAZ
+🖥️  Dashboard connected: PFKJ7qjuBr2cYdNwAAAh

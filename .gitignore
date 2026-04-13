@@ -1,0 +1,20 @@
+# Dependencies
+node_modules/
+dist/
+build/
+.env
+
+# WhatsApp Session & Cache
+.wwebjs_auth/
+.wwebjs_cache/
+backend/.wwebjs_auth/
+backend/.wwebjs_cache/
+backend/uploads/
+Auth/
+
+# Database
+*.db
+backend/*.db
+
+# OS
+.DS_Store

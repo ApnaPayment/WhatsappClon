@@ -1,0 +1,55 @@
+@import "tailwindcss";
+
+@theme {
+  --color-primary: #4ade80;
+  --color-primary-dark: #22c55e;
+  --color-bg-dark: #0f172a;
+  --color-bg-panel: #1e293b;
+  --color-bg-lighter: #334155;
+  --color-text-main: #f8fafc;
+  --color-text-muted: #94a3b8;
+  
+  --color-cat-sales: #8b5cf6;
+  --color-cat-support: #3b82f6;
+  --color-cat-inquiry: #f59e0b;
+  --color-cat-urgent: #ef4444;
+}
+
+@layer base {
+  body {
+    background-color: var(--color-bg-dark);
+    color: var(--color-text-main);
+    font-family: 'Inter', system-ui, Avenir, Helvetica, Arial, sans-serif;
+  }
+}
+
+/* Custom Webkit Scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent; 
+}
+::-webkit-scrollbar-thumb {
+  background: var(--color-bg-lighter); 
+  border-radius: 10px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--color-text-muted); 
+}
+
+@keyframes shimmer {
+  0% { background-position: -468px 0; }
+  100% { background-position: 468px 0; }
+}
+
+.skeleton {
+  background: #1e293b;
+  background-image: linear-gradient(to right, #1e293b 0%, #2a3942 20%, #1e293b 40%, #1e293b 100%);
+  background-repeat: no-repeat;
+  background-size: 800px 104px; 
+  display: inline-block;
+  position: relative;
+  animation: shimmer 1.2s linear infinite forwards;
+  border-radius: 4px;
+}
