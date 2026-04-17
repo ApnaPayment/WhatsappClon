@@ -5,18 +5,55 @@ const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
 const { Server } = require('socket.io');
+const {
+  authenticate,
+  getSessionUser,
+  getSessionContext,
+  destroySession,
+  listSessionsForUser,
+  revokeSessionForUser,
+  revokeAllOtherSessionsForUser,
+  getSeededAdmins
+} = require('./authService');
 
 const { 
   initializeWhatsApp, handleNewSocket, setAutoReply, 
   fetchChatMessages, getMessageMedia, sendMessage, sendMedia,
   logoutWhatsApp, getTicket, updateTicket, getRemarksForChat,
-  addRemark, getStaffList, saveStaffList, getProfilePic, getChatMetadata
+  addRemark, getStaffList, saveStaffList, getProfilePic, getChatMetadata,
+  getChatsPage, getSessionInfo, getWhatsAppCapabilities,
+  getChatContactInfo, setContactBlocked,
+  performChatAction, performMessageAction,
+  manageGroupParticipants, updateGroupSettings, getGroupInviteCode,
+  searchMessages
 } = require('./whatsappService');
+
+const {
+  getContact, upsertContact,
+  listUsers,
+  getLabels, createLabel, deleteLabel, getChatLabels, setChatLabel, getChatsForLabel,
+  getQuickReplies, createQuickReply, updateQuickReply, deleteQuickReply,
+  getTasks, createTask, updateTask, deleteTask,
+  getBroadcasts, createBroadcast, updateBroadcast, deleteBroadcast,
+  getDeals, createDeal, updateDeal, deleteDeal,
+  setPinned, setArchived, getArchivedChatIds, getPinnedChatIds,
+  getEnhancedAnalytics
+} = require('./dbService');
 
 const app = express();
 const server = http.createServer(app);
 const io = new Server(server, {
   cors: { origin: '*', methods: ['GET', 'POST'] }
+});
+
+io.use((socket, next) => {
+  const token = socket.handshake.auth?.token;
+  const user = getSessionUser(token);
+  if (!user) {
+    return next(new Error('Unauthorized'));
+  }
+  socket.user = user;
+  next();
 });
 
 app.use(cors());
@@ -29,6 +66,135 @@ const upload = multer({ dest: 'uploads/' });
 
 app.get('/api/status', (req, res) => {
   res.json({ status: 'ok' });
+});
+
+app.get('/api/auth/bootstrap', (req, res) => {
+  res.json({
+    seededAdmins: getSeededAdmins().map((user) => ({
+      ...user,
+      samplePassword: `${user.name}@123`
+    }))
+  });
+});
+
+app.post('/api/auth/login', (req, res) => {
+  const { username, password } = req.body || {};
+  if (!username || !password) return res.status(400).json({ error: 'username and password required' });
+  const result = authenticate(username, password, {
+    userAgent: req.headers['user-agent'] || null,
+    ipAddress: req.ip || null,
+    deviceName: req.body?.deviceName || null,
+  });
+  if (!result) return res.status(401).json({ error: 'Invalid username or password' });
+  res.json(result);
+});
+
+const PUBLIC_API_PREFIXES = [
+  '/api/status',
+  '/api/auth/login',
+  '/api/auth/bootstrap',
+  '/api/media/',
+  '/api/avatars/',
+];
+
+const resolveBearerToken = (req) => {
+  const authHeader = req.headers.authorization || '';
+  return authHeader.startsWith('Bearer ') ? authHeader.slice(7) : null;
+};
+
+app.use((req, res, next) => {
+  if (req.method === 'OPTIONS') return next();
+  if (PUBLIC_API_PREFIXES.some((prefix) => req.path === prefix || req.path.startsWith(prefix))) {
+    return next();
+  }
+
+  const authContext = getSessionContext(resolveBearerToken(req));
+  if (!authContext?.user) {
+    return res.status(401).json({ error: 'Unauthorized' });
+  }
+
+  req.user = authContext.user;
+  req.authSession = authContext.session;
+  next();
+});
+
+app.get('/api/auth/me', (req, res) => {
+  res.json({ user: req.user });
+});
+
+app.post('/api/auth/logout', (req, res) => {
+  destroySession(resolveBearerToken(req));
+  res.json({ success: true });
+});
+
+app.get('/api/auth/sessions', (req, res) => {
+  const currentToken = resolveBearerToken(req);
+  const sessions = listSessionsForUser(req.user.id, currentToken);
+  res.json({ sessions });
+});
+
+app.post('/api/auth/sessions/:id/revoke', (req, res) => {
+  const sessionId = Number(req.params.id || 0);
+  if (!sessionId) return res.status(400).json({ error: 'Invalid session id' });
+
+  const revoked = revokeSessionForUser(req.user.id, sessionId);
+  if (!revoked) return res.status(404).json({ error: 'Session not found or already revoked' });
+  res.json({ success: true });
+});
+
+app.post('/api/auth/sessions/revoke-others', (req, res) => {
+  const currentToken = resolveBearerToken(req);
+  const revokedCount = revokeAllOtherSessionsForUser(req.user.id, currentToken);
+  res.json({ success: true, revokedCount });
+});
+
+app.get('/api/users', (req, res) => {
+  res.json(listUsers());
+});
+
+app.get('/api/whatsapp/session', async (req, res) => {
+  res.json(await getSessionInfo());
+});
+
+app.get('/api/whatsapp/capabilities', (req, res) => {
+  res.json(getWhatsAppCapabilities());
+});
+
+app.get('/api/chats', async (req, res) => {
+  try {
+    const page = await getChatsPage({
+      offset: req.query.offset,
+      limit: req.query.limit,
+      search: req.query.search,
+      includeArchived: req.query.includeArchived !== 'false',
+      chatType: req.query.chatType || 'all',
+      forceRefresh: req.query.force === 'true'
+    });
+    res.json(page);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/chats/:id/messages', async (req, res) => {
+  try {
+    const result = await fetchChatMessages(req.params.id, {
+      limit: req.query.limit || 40,
+      before: req.query.before || 0
+    });
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/chats/:id/actions', async (req, res) => {
+  try {
+    const result = await performChatAction(req.params.id, req.body || {});
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
 });
 
 app.get('/api/media/:msgId', async (req, res) => {
@@ -215,9 +381,285 @@ app.post('/api/logout', async (req, res) => {
   }
 });
 
+// ─── CONTACT / CUSTOMER PROFILE ────────────────────────────────────────────
+app.get('/api/contacts/:chatId', (req, res) => {
+  res.json(getContact(req.params.chatId) || {});
+});
+
+app.get('/api/contacts/:chatId/whatsapp', async (req, res) => {
+  try {
+    res.json((await getChatContactInfo(req.params.chatId)) || {});
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/contacts/:chatId/block', async (req, res) => {
+  try {
+    const result = await setContactBlocked(req.params.chatId, req.body?.blocked !== false);
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/contacts/:chatId', (req, res) => {
+  try {
+    const contact = upsertContact(req.params.chatId, req.body);
+    res.json(contact);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ─── LABELS ─────────────────────────────────────────────────────────────────
+app.get('/api/labels', (req, res) => {
+  res.json(getLabels());
+});
+
+app.post('/api/labels', (req, res) => {
+  const { name, color } = req.body;
+  if (!name) return res.status(400).json({ error: 'Name required' });
+  try {
+    res.json(createLabel(name, color));
+  } catch (err) {
+    res.status(400).json({ error: 'Label name already exists' });
+  }
+});
+
+app.delete('/api/labels/:id', (req, res) => {
+  deleteLabel(parseInt(req.params.id));
+  res.json({ success: true });
+});
+
+app.get('/api/chats/:id/labels', (req, res) => {
+  res.json(getChatLabels(req.params.id));
+});
+
+app.post('/api/chats/:id/labels', (req, res) => {
+  const { labelId, active } = req.body;
+  if (!labelId) return res.status(400).json({ error: 'labelId required' });
+  setChatLabel(req.params.id, labelId, active !== false);
+  res.json({ success: true });
+});
+
+app.get('/api/labels/:id/chats', (req, res) => {
+  res.json(getChatsForLabel(parseInt(req.params.id)));
+});
+
+// ─── QUICK REPLIES ───────────────────────────────────────────────────────────
+app.get('/api/quick-replies', (req, res) => {
+  res.json(getQuickReplies());
+});
+
+app.post('/api/quick-replies', (req, res) => {
+  const { title, body } = req.body;
+  if (!title || !body) return res.status(400).json({ error: 'title and body required' });
+  res.json(createQuickReply(req.body));
+});
+
+app.put('/api/quick-replies/:id', (req, res) => {
+  res.json(updateQuickReply(parseInt(req.params.id), req.body));
+});
+
+app.delete('/api/quick-replies/:id', (req, res) => {
+  deleteQuickReply(parseInt(req.params.id));
+  res.json({ success: true });
+});
+
+// ─── TASKS ──────────────────────────────────────────────────────────────────
+app.get('/api/tasks', (req, res) => {
+  res.json(getTasks(req.query));
+});
+
+app.post('/api/tasks', (req, res) => {
+  const { title } = req.body;
+  if (!title) return res.status(400).json({ error: 'title required' });
+  res.json(createTask(req.body));
+});
+
+app.put('/api/tasks/:id', (req, res) => {
+  res.json(updateTask(parseInt(req.params.id), req.body));
+});
+
+app.delete('/api/tasks/:id', (req, res) => {
+  deleteTask(parseInt(req.params.id));
+  res.json({ success: true });
+});
+
+// ─── BROADCASTS ──────────────────────────────────────────────────────────────
+app.get('/api/broadcasts', (req, res) => {
+  const broadcasts = getBroadcasts().map(b => ({ ...b, recipients: JSON.parse(b.recipients || '[]') }));
+  res.json(broadcasts);
+});
+
+app.post('/api/broadcasts', (req, res) => {
+  const { title, message } = req.body;
+  if (!title || !message) return res.status(400).json({ error: 'title and message required' });
+  const broadcast = createBroadcast(req.body);
+  res.json({ ...broadcast, recipients: JSON.parse(broadcast.recipients || '[]') });
+});
+
+app.put('/api/broadcasts/:id', (req, res) => {
+  const broadcast = updateBroadcast(parseInt(req.params.id), req.body);
+  res.json({ ...broadcast, recipients: JSON.parse(broadcast.recipients || '[]') });
+});
+
+app.delete('/api/broadcasts/:id', (req, res) => {
+  deleteBroadcast(parseInt(req.params.id));
+  res.json({ success: true });
+});
+
+// Send a broadcast
+app.post('/api/broadcasts/:id/send', async (req, res) => {
+  const broadcast = getBroadcasts().find(b => b.id === parseInt(req.params.id));
+  if (!broadcast) return res.status(404).json({ error: 'Broadcast not found' });
+  const recipients = JSON.parse(broadcast.recipients || '[]');
+  if (!recipients.length) return res.status(400).json({ error: 'No recipients' });
+  
+  updateBroadcast(broadcast.id, { status: 'sending' });
+  let sent = 0; let failed = 0;
+  for (const chatId of recipients) {
+    try {
+      await sendMessage(chatId, broadcast.message);
+      sent++;
+      await new Promise(r => setTimeout(r, 1200)); // Rate limit: 1.2s between messages
+    } catch (err) {
+      failed++;
+    }
+  }
+  const now = Math.floor(Date.now() / 1000);
+  const updated = updateBroadcast(broadcast.id, { status: 'sent', sent_count: sent, failed_count: failed, sent_at: now });
+  res.json({ ...updated, recipients });
+});
+
+// ─── DEALS / PIPELINE ────────────────────────────────────────────────────────
+app.get('/api/deals', (req, res) => {
+  res.json(getDeals(req.query));
+});
+
+app.post('/api/deals', (req, res) => {
+  const { title } = req.body;
+  if (!title) return res.status(400).json({ error: 'title required' });
+  res.json(createDeal(req.body));
+});
+
+app.put('/api/deals/:id', (req, res) => {
+  res.json(updateDeal(parseInt(req.params.id), req.body));
+});
+
+app.delete('/api/deals/:id', (req, res) => {
+  deleteDeal(parseInt(req.params.id));
+  res.json({ success: true });
+});
+
+// ─── PIN / ARCHIVE ───────────────────────────────────────────────────────────
+app.post('/api/chats/:id/pin', (req, res) => {
+  Promise.resolve().then(async () => {
+    const { pinned } = req.body;
+    setPinned(req.params.id, !!pinned);
+    try {
+      await performChatAction(req.params.id, { action: pinned ? 'pin' : 'unpin' });
+    } catch (err) {}
+    res.json({ success: true });
+  }).catch(err => res.status(400).json({ error: err.message }));
+});
+
+app.post('/api/chats/:id/archive', (req, res) => {
+  Promise.resolve().then(async () => {
+    const { archived } = req.body;
+    setArchived(req.params.id, !!archived);
+    try {
+      await performChatAction(req.params.id, { action: archived ? 'archive' : 'unarchive' });
+    } catch (err) {}
+    res.json({ success: true });
+  }).catch(err => res.status(400).json({ error: err.message }));
+});
+
+app.get('/api/chats/archived-ids', (req, res) => {
+  res.json(getArchivedChatIds());
+});
+
+app.get('/api/chats/pinned-ids', (req, res) => {
+  res.json(getPinnedChatIds());
+});
+
+// ─── ENHANCED ANALYTICS ──────────────────────────────────────────────────────
+app.get('/api/analytics', (req, res) => {
+  res.json(getEnhancedAnalytics());
+});
+
+// ─── NEW CHAT ────────────────────────────────────────────────────────────────
+app.post('/api/new-chat', async (req, res) => {
+  const { phone, message } = req.body;
+  if (!phone) return res.status(400).json({ error: 'phone required' });
+  // Normalize phone: strip + and spaces, add @c.us
+  const normalized = phone.replace(/\D/g, '');
+  const chatId = `${normalized}@c.us`;
+  try {
+    if (message) {
+      const sent = await sendMessage(chatId, message);
+      res.json({ success: true, chatId, message: sent });
+    } else {
+      res.json({ success: true, chatId });
+    }
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// ─── MESSAGE ACTIONS / SEARCH ───────────────────────────────────────────────
+app.get('/api/search/messages', async (req, res) => {
+  try {
+    if (!req.query.q) return res.status(400).json({ error: 'q required' });
+    const results = await searchMessages(req.query.q, {
+      page: req.query.page,
+      limit: req.query.limit,
+      chatId: req.query.chatId
+    });
+    res.json(results);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/messages/:id/actions', async (req, res) => {
+  try {
+    const result = await performMessageAction(req.params.id, req.body || {});
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// ─── GROUP MANAGEMENT ────────────────────────────────────────────────────────
+app.get('/api/groups/:id/invite-code', async (req, res) => {
+  try {
+    res.json(await getGroupInviteCode(req.params.id));
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/groups/:id/participants', async (req, res) => {
+  try {
+    res.json(await manageGroupParticipants(req.params.id, req.body || {}));
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/groups/:id/settings', async (req, res) => {
+  try {
+    res.json(await updateGroupSettings(req.params.id, req.body || {}));
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
 // ONE unified connection handler (no duplicates)
 io.on('connection', (socket) => {
-  console.log('🖥️  Dashboard connected:', socket.id);
+  console.log(`🖥️  Dashboard connected: ${socket.id} (${socket.user?.username || 'unknown'})`);
 
   // Replay current WhatsApp state to this socket
   handleNewSocket(socket);
@@ -230,30 +672,49 @@ io.on('connection', (socket) => {
   });
 
   // Frontend requests messages for a specific chat
-  socket.on('whatsapp:fetch_messages', async ({ chatId, limit }) => {
-    const messages = await fetchChatMessages(chatId, limit || 40);
-    socket.emit('whatsapp:messages_loaded', { chatId, messages });
+  socket.on('whatsapp:fetch_messages', async ({ chatId, limit, before = 0, mode = 'replace' }) => {
+    const result = await fetchChatMessages(chatId, {
+      limit: limit || 40,
+      before: before || 0
+    });
+    socket.emit('whatsapp:messages_loaded', {
+      chatId,
+      messages: result.messages || [],
+      hasMoreOlder: !!result.hasMoreOlder,
+      loaded: Number(result.loaded || 0),
+      mode: mode === 'prepend' ? 'prepend' : 'replace'
+    });
   });
 
   // Frontend requests more chats (infinite scroll)
-  socket.on('whatsapp:load_more_chats', ({ offset, limit }) => {
-    const { getCachedChats } = require('./whatsappService');
-    const allChats = getCachedChats();
-    if (!allChats || allChats.length === 0) return;
-    
-    const nextBatch = allChats.slice(offset, offset + limit);
-    if (nextBatch.length > 0) {
+  socket.on('whatsapp:load_more_chats', async ({ offset, limit, search, includeArchived, chatType }) => {
+    try {
+      const nextPage = await getChatsPage({ offset, limit, search, includeArchived, chatType });
+      if (nextPage.chats.length > 0) {
+        socket.emit('whatsapp:chats_loaded', {
+          ...nextPage,
+          isAppend: true
+        });
+      }
+    } catch (err) {
+      socket.emit('whatsapp:error', { error: err.message });
+    }
+  });
+
+  socket.on('whatsapp:fetch_chats', async ({ offset = 0, limit = 50, search = '', includeArchived = true, chatType = 'all', forceRefresh = false } = {}) => {
+    try {
+      const page = await getChatsPage({ offset, limit, search, includeArchived, chatType, forceRefresh });
       socket.emit('whatsapp:chats_loaded', {
-        chats: nextBatch,
-        hasMore: allChats.length > offset + limit,
-        total: allChats.length,
-        isAppend: true
+        ...page,
+        isAppend: Number(offset) > 0
       });
+    } catch (err) {
+      socket.emit('whatsapp:error', { error: err.message });
     }
   });
 
   socket.on('disconnect', () => {
-    console.log('🖥️  Dashboard disconnected:', socket.id);
+    console.log(`🖥️  Dashboard disconnected: ${socket.id}`);
   });
 });
 

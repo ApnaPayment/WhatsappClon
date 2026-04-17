@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 
 const COLORS = [
   '#f87171', '#fb923c', '#fbbf24', '#facc15', '#a3e635', 
@@ -23,11 +23,21 @@ function getInitials(name) {
   return name.trim().charAt(0).toUpperCase();
 }
 
+// Avoid repeated failed avatar requests during the same app session.
+const failedAvatarIds = new Set();
+
 export default function Avatar({ id, name, size = 46, fontSize = '1rem' }) {
-  const [error, setError] = useState(false);
+  const [error, setError] = useState(() => failedAvatarIds.has(id));
   const [retryCount, setRetryCount] = useState(0);
-  const initials = getInitials(name || id.split('@')[0]);
-  const color = COLORS[getHashCode(id) % COLORS.length];
+  const safeId = String(id || 'unknown');
+  const initials = getInitials(name || safeId.split('@')[0]);
+  const color = COLORS[getHashCode(safeId) % COLORS.length];
+
+  useEffect(() => {
+    const hasKnownFailure = failedAvatarIds.has(safeId);
+    setError(hasKnownFailure);
+    setRetryCount(0);
+  }, [safeId]);
 
   const containerStyle = {
     width: size,
@@ -43,17 +53,18 @@ export default function Avatar({ id, name, size = 46, fontSize = '1rem' }) {
     transition: 'all 0.3s ease'
   };
 
-  const avatarUrl = `http://localhost:3001/api/avatars/${id}?v=${retryCount}`;
+  const avatarUrl = `/api/avatars/${encodeURIComponent(safeId)}?v=${retryCount}`;
 
   return (
-    <div style={containerStyle} title={name || id}>
+    <div style={containerStyle} title={name || safeId}>
       {!error && (
         <img
           src={avatarUrl}
           onError={() => {
-            if (retryCount < 2) {
+            if (retryCount < 1) {
               setTimeout(() => setRetryCount(prev => prev + 1), 3000);
             } else {
+              failedAvatarIds.add(safeId);
               setError(true);
             }
           }}
