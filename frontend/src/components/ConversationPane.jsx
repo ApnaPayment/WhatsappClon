@@ -1,6 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { User, Bot, Check, CheckCheck, Loader2, Image, FileText, Mic, Send, Info, X, Users, Calendar, Search, MessageSquareCode, StickyNote, AlertCircle, Clock } from 'lucide-react';
+import { User, Bot, Check, CheckCheck, Loader2, Image, FileText, Mic, Send, Info, X, Users, Calendar, Search, MessageSquareCode, StickyNote, AlertCircle, Clock, Zap, UserCircle2, MoreVertical, Archive, Pin, RefreshCw, Volume2, SmilePlus, Trash2, Pencil, Star, StarOff, Eye } from 'lucide-react';
 import Avatar from './Avatar';
+import QuickRepliesModal from './QuickRepliesModal';
+import CustomerProfile from './CustomerProfile';
+
+const API = '';
 
 function formatMsgTime(ts) {
   if (!ts) return '';
@@ -83,7 +87,7 @@ function RetryingImage({ src, alt, style }) {
 }
 
 function RenderMedia({ msg }) {
-  const url = `http://localhost:3001/api/media/${msg.id}`;
+  const url = `/api/media/${msg.id}`;
   if (msg.type === 'image') {
     return <RetryingImage src={url} alt="media" style={{ maxWidth: 240, maxHeight: 240, borderRadius: 8, cursor: 'pointer', display: 'block' }} />;
   }
@@ -96,8 +100,10 @@ const categoryColors = {
   sales: '#a78bfa', support: '#60a5fa', inquiry: '#fbbf24', urgent: '#f87171', other: '#9ca3af'
 };
 
-export default function ConversationPane({ contact, messages, aiData, draft, onDraftChange, onSend, colors: C }) {
+export default function ConversationPane({ contact, messages, aiData, draft, onDraftChange, onSend, onRefreshMessages, onLoadOlderMessages, messageMeta, colors: C }) {
   const [showInfo, setShowInfo] = useState(false);
+  const [showProfile, setShowProfile] = useState(false); // Customer CRM profile
+  const [showQuickReplies, setShowQuickReplies] = useState(false);
   const [showRemarks, setShowRemarks] = useState(false);
   const [ticket, setTicket] = useState({ status: 'open', priority: 'med' });
   const [allRemarks, setAllRemarks] = useState([]);
@@ -106,8 +112,11 @@ export default function ConversationPane({ contact, messages, aiData, draft, onD
   const [chatSearch, setChatSearch] = useState('');
   const [selectedMsgId, setSelectedMsgId] = useState(null);
   const [newRemark, setNewRemark] = useState('');
+  const [chatMenuOpen, setChatMenuOpen] = useState(false);
+  const [messageMenu, setMessageMenu] = useState(null);
   const messagesEndRef = useRef(null);
   const chatContainerRef = useRef(null);
+  const previousScrollHeightRef = useRef(0);
   const fileInputRef = useRef(null);
 
   const filteredMessages = messages?.filter(m => 
@@ -125,17 +134,52 @@ export default function ConversationPane({ contact, messages, aiData, draft, onD
   }, [messages]);
 
   useEffect(() => {
+    const container = chatContainerRef.current;
+    if (!container || !messageMeta?.loading) return;
+    previousScrollHeightRef.current = container.scrollHeight;
+  }, [messageMeta?.loading]);
+
+  useEffect(() => {
+    const container = chatContainerRef.current;
+    if (!container) return;
+    if (!messageMeta?.loading && previousScrollHeightRef.current > 0) {
+      const delta = container.scrollHeight - previousScrollHeightRef.current;
+      if (delta > 0 && messageMeta?.initialized) {
+        container.scrollTop = container.scrollTop + delta;
+      }
+      previousScrollHeightRef.current = 0;
+    }
+  }, [messages, messageMeta?.loading, messageMeta?.initialized]);
+
+  const handleMessageScroll = () => {
+    if (!contact?.id || !chatContainerRef.current) return;
+    const atTop = chatContainerRef.current.scrollTop <= 80;
+    if (atTop && messageMeta?.hasMoreOlder && !messageMeta?.loading) {
+      onLoadOlderMessages?.(contact.id);
+    }
+  };
+
+  useEffect(() => {
     if (contact) {
-      fetch(`http://localhost:3001/api/chats/${encodeURIComponent(contact.id)}/metadata`).then(r => r.json()).then(setMetadata).catch(() => {});
-      fetch(`http://localhost:3001/api/chats/${encodeURIComponent(contact.id)}/ticket`).then(r => r.json()).then(setTicket).catch(() => {});
-      fetch(`http://localhost:3001/api/chats/${encodeURIComponent(contact.id)}/remarks`).then(r => r.json()).then(setAllRemarks).catch(() => {});
+      fetch(`${API}/api/chats/${encodeURIComponent(contact.id)}/metadata`).then(r => r.json()).then(setMetadata).catch(() => {});
+      fetch(`${API}/api/chats/${encodeURIComponent(contact.id)}/ticket`).then(r => r.json()).then(setTicket).catch(() => {});
+      fetch(`${API}/api/chats/${encodeURIComponent(contact.id)}/remarks`).then(r => r.json()).then(setAllRemarks).catch(() => {});
     }
   }, [contact]);
+
+  useEffect(() => {
+    const closeMenus = () => {
+      setChatMenuOpen(false);
+      setMessageMenu(null);
+    };
+    document.addEventListener('click', closeMenus);
+    return () => document.removeEventListener('click', closeMenus);
+  }, []);
 
   const updateTicketData = async (updates) => {
     const newTicket = { ...ticket, ...updates };
     setTicket(newTicket);
-    await fetch(`http://localhost:3001/api/chats/${encodeURIComponent(contact.id)}/ticket`, {
+    await fetch(`${API}/api/chats/${encodeURIComponent(contact.id)}/ticket`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(newTicket)
     });
@@ -143,15 +187,84 @@ export default function ConversationPane({ contact, messages, aiData, draft, onD
 
   const handleAddRemark = async () => {
     if (!newRemark.trim() || !selectedMsgId) return;
-    await fetch(`http://localhost:3001/api/messages/${selectedMsgId}/remarks`, {
+    await fetch(`${API}/api/messages/${selectedMsgId}/remarks`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ text: newRemark, author: 'Agent' })
     });
     setNewRemark('');
     setSelectedMsgId(null);
-    const r = await fetch(`http://localhost:3001/api/chats/${encodeURIComponent(contact.id)}/remarks`);
+    const r = await fetch(`${API}/api/chats/${encodeURIComponent(contact.id)}/remarks`);
     setAllRemarks(await r.json());
   };
+
+  const refreshMetadata = async () => {
+    if (!contact?.id) return;
+    const [metadataRes, remarksRes] = await Promise.all([
+      fetch(`${API}/api/chats/${encodeURIComponent(contact.id)}/metadata`).then(r => r.json()).catch(() => null),
+      fetch(`${API}/api/chats/${encodeURIComponent(contact.id)}/remarks`).then(r => r.json()).catch(() => null),
+    ]);
+    if (metadataRes) setMetadata(metadataRes);
+    if (remarksRes) setAllRemarks(remarksRes);
+  };
+
+  const runChatAction = async (action, payload = {}) => {
+    if (!contact?.id) return;
+    setChatMenuOpen(false);
+    await fetch(`${API}/api/chats/${encodeURIComponent(contact.id)}/actions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action, ...payload })
+    });
+    await refreshMetadata();
+    onRefreshMessages?.(contact.id);
+  };
+
+  const runMessageAction = async (msg, action) => {
+    setMessageMenu(null);
+    if (!msg?.id) return;
+
+    const payload = { action };
+    if (action === 'react') {
+      const reaction = window.prompt('Reaction emoji', '👍');
+      if (!reaction) return;
+      payload.reaction = reaction;
+    }
+    if (action === 'edit') {
+      const body = window.prompt('Edit message', msg.body || '');
+      if (body === null) return;
+      payload.body = body;
+    }
+    if (action === 'forward') {
+      const toChatId = window.prompt('Forward to chat ID');
+      if (!toChatId) return;
+      payload.toChatId = toChatId;
+    }
+    if (action === 'deleteEveryone') {
+      payload.action = 'delete';
+      payload.forEveryone = true;
+    }
+    if (action === 'deleteMe') {
+      payload.action = 'delete';
+      payload.forEveryone = false;
+    }
+
+    await fetch(`${API}/api/messages/${encodeURIComponent(msg.id)}/actions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+
+    onRefreshMessages?.(contact.id);
+  };
+
+  const CHAT_ACTIONS = [
+    { key: 'syncHistory', label: 'Refresh History', icon: <RefreshCw size={14} /> },
+    { key: 'sendSeen', label: 'Mark Seen', icon: <Eye size={14} /> },
+    { key: 'markUnread', label: 'Mark Unread', icon: <MessageSquareCode size={14} /> },
+    { key: metadata?.muted ? 'unmute' : 'mute', label: metadata?.muted ? 'Unmute Chat' : 'Mute Chat (1h)', icon: <Volume2 size={14} />, payload: metadata?.muted ? {} : { minutes: 60 } },
+    { key: metadata?.pinned ? 'unpin' : 'pin', label: metadata?.pinned ? 'Unpin Chat' : 'Pin Chat', icon: <Pin size={14} /> },
+    { key: metadata?.archived ? 'unarchive' : 'archive', label: metadata?.archived ? 'Unarchive Chat' : 'Archive Chat', icon: <Archive size={14} /> },
+  ];
 
   // Auto-fill draft with latest AI suggestion if currently empty
   useEffect(() => {
@@ -230,12 +343,33 @@ export default function ConversationPane({ contact, messages, aiData, draft, onD
               <option value="high">High Priority</option>
             </select>
 
+            <button onClick={() => setShowSearch(!showSearch)} title="Search in chat" style={{ background:'transparent', border:'none', color: showSearch ? '#00a884' : 'inherit', cursor:'pointer', display: 'flex', alignItems: 'center' }}>
+              <Search size={20} />
+            </button>
             <button onClick={() => setShowRemarks(!showRemarks)} title="Internal Remarks" style={{ background:'transparent', border:'none', color: showRemarks ? '#00a884' : 'inherit', cursor:'pointer', display: 'flex', alignItems: 'center' }}>
               <StickyNote size={20} />
             </button>
-            <button onClick={() => setShowInfo(!showInfo)} style={{ background:'transparent', border:'none', color: showInfo ? '#00a884' : 'inherit', cursor:'pointer', display: 'flex', alignItems: 'center' }}>
+            <button onClick={() => { setShowProfile(!showProfile); setShowInfo(false); }} title="Customer Profile (CRM)" style={{ background:'transparent', border:'none', color: showProfile ? '#00a884' : 'inherit', cursor:'pointer', display: 'flex', alignItems: 'center' }}>
+              <UserCircle2 size={20} />
+            </button>
+            <button onClick={() => { setShowInfo(!showInfo); setShowProfile(false); }} style={{ background:'transparent', border:'none', color: showInfo ? '#00a884' : 'inherit', cursor:'pointer', display: 'flex', alignItems: 'center' }}>
               {showInfo ? <X size={20} /> : <Info size={20} />}
             </button>
+            <div style={{ position: 'relative' }} onClick={e => e.stopPropagation()}>
+              <button onClick={() => setChatMenuOpen(v => !v)} title="Chat actions" style={{ background:'transparent', border:'none', color: chatMenuOpen ? '#00a884' : 'inherit', cursor:'pointer', display: 'flex', alignItems: 'center' }}>
+                <MoreVertical size={20} />
+              </button>
+              {chatMenuOpen && (
+                <div style={{ position: 'absolute', top: 'calc(100% + 8px)', right: 0, minWidth: 190, background: '#2a3942', border: '1px solid #374151', borderRadius: '0.625rem', boxShadow: '0 16px 48px rgba(0,0,0,0.45)', overflow: 'hidden', zIndex: 20 }}>
+                  {CHAT_ACTIONS.map(item => (
+                    <button key={item.key} onClick={() => runChatAction(item.key, item.payload || {})} style={{ width: '100%', background: 'transparent', border: 'none', color: '#e9edef', fontSize: '0.8125rem', padding: '0.7rem 0.875rem', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '0.625rem', textAlign: 'left' }} onMouseEnter={e => e.currentTarget.style.background = '#374151'} onMouseLeave={e => e.currentTarget.style.background = 'transparent'}>
+                      {item.icon}
+                      {item.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
           </div>
         </div>
 
@@ -259,8 +393,19 @@ export default function ConversationPane({ contact, messages, aiData, draft, onD
         {/* Messages */}
         <div 
           ref={chatContainerRef}
+          onScroll={handleMessageScroll}
           style={{ flex: 1, overflowY: 'auto', padding: '1rem', display: 'flex', flexDirection: 'column', gap: '0.625rem', backgroundImage: 'radial-gradient(rgba(0,168,132,0.03) 1px, transparent 1px)', backgroundSize: '30px 30px' }}
         >
+          {messageMeta?.loading && messageMeta?.initialized && (
+            <div style={{ textAlign: 'center', color: '#8696a0', fontSize: '0.75rem', padding: '0.35rem 0' }}>
+              Loading older messages...
+            </div>
+          )}
+          {!messageMeta?.hasMoreOlder && messageMeta?.initialized && (messages?.length || 0) > 0 && (
+            <div style={{ textAlign: 'center', color: '#6b7280', fontSize: '0.7rem', padding: '0.25rem 0 0.35rem' }}>
+              Start of conversation
+            </div>
+          )}
           {messages === null ? (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
               {[1,2,3,4,5].map(i => (
@@ -274,6 +419,10 @@ export default function ConversationPane({ contact, messages, aiData, draft, onD
             </div>
           ) : (!filteredMessages) ? (
             <div style={{ padding: '2rem', textAlign: 'center', color: '#8696a0' }}>Initializing conversation...</div>
+          ) : (filteredMessages.length === 0) ? (
+            <div style={{ padding: '2rem', textAlign: 'center', color: '#8696a0' }}>
+              {chatSearch ? 'No messages match your search.' : 'No messages available for this chat yet.'}
+            </div>
           ) : (
             filteredMessages.map((msg, idx) => {
               const fromMe = msg.fromMe;
@@ -299,6 +448,12 @@ export default function ConversationPane({ contact, messages, aiData, draft, onD
                         style={{ background: 'transparent', border: 'none', color: 'rgba(255,255,255,0.2)', cursor: 'pointer', padding: '0 2px' }}
                       >
                         <MessageSquareCode size={14} />
+                      </button>
+                      <button
+                        onClick={(e) => { e.stopPropagation(); setMessageMenu({ x: e.clientX, y: e.clientY, msg }); }}
+                        style={{ background: 'transparent', border: 'none', color: 'rgba(255,255,255,0.24)', cursor: 'pointer', padding: '0 2px' }}
+                      >
+                        <MoreVertical size={14} />
                       </button>
                     </div>
                     <div style={{ display: 'flex', justifyContent: 'flex-end', alignItems: 'center', gap: '3px', marginTop: '2px' }}>
@@ -331,7 +486,7 @@ export default function ConversationPane({ contact, messages, aiData, draft, onD
               const formData = new FormData();
               formData.append('chatId', contact.id);
               formData.append('file', file);
-              await fetch('http://localhost:3001/api/send-media', { method: 'POST', body: formData });
+              await fetch('/api/send-media', { method: 'POST', body: formData });
               e.target.value = '';
             }}
           />
@@ -341,6 +496,14 @@ export default function ConversationPane({ contact, messages, aiData, draft, onD
             style={{ background: 'transparent', border: 'none', color: '#8696a0', padding: '0.5rem', cursor: 'pointer', display: 'flex' }}
           >
             <Image size={24} />
+          </button>
+
+          <button
+            title="Quick Replies"
+            onClick={() => setShowQuickReplies(true)}
+            style={{ background: 'transparent', border: 'none', color: '#8696a0', padding: '0.5rem', cursor: 'pointer', display: 'flex' }}
+          >
+            <Zap size={22} />
           </button>
           
           <div style={{ flex: 1, minHeight: 42, background: '#2a3942', borderRadius: '0.5rem', padding: '0.5rem 0.75rem', display: 'flex', alignItems: 'center' }}>
@@ -367,6 +530,11 @@ export default function ConversationPane({ contact, messages, aiData, draft, onD
           </button>
         </div>
       </div>
+
+      {/* Customer CRM Profile Panel */}
+      {showProfile && (
+        <CustomerProfile contact={contact} chatMetadata={metadata} onClose={() => setShowProfile(false)} />
+      )}
 
       {/* Info Sidebar */}
       {showInfo && (
@@ -447,10 +615,35 @@ export default function ConversationPane({ contact, messages, aiData, draft, onD
         </div>
       )}
 
+      {messageMenu && (
+        <div style={{ position: 'fixed', top: messageMenu.y, left: messageMenu.x, minWidth: 180, background: '#2a3942', border: '1px solid #374151', borderRadius: '0.625rem', boxShadow: '0 16px 48px rgba(0,0,0,0.45)', overflow: 'hidden', zIndex: 50 }} onClick={e => e.stopPropagation()}>
+          {[
+            { key: 'react', label: 'React', icon: <SmilePlus size={14} /> },
+            ...(messageMenu.msg.fromMe ? [{ key: 'edit', label: 'Edit', icon: <Pencil size={14} /> }] : []),
+            { key: messageMenu.msg.isStarred ? 'unstar' : 'star', label: messageMenu.msg.isStarred ? 'Unstar' : 'Star', icon: messageMenu.msg.isStarred ? <StarOff size={14} /> : <Star size={14} /> },
+            { key: 'forward', label: 'Forward', icon: <RefreshCw size={14} /> },
+            { key: 'deleteMe', label: 'Delete for me', icon: <Trash2 size={14} /> },
+            ...(messageMenu.msg.fromMe ? [{ key: 'deleteEveryone', label: 'Delete for everyone', icon: <Trash2 size={14} /> }] : []),
+          ].map(item => (
+            <button key={item.key} onClick={() => runMessageAction(messageMenu.msg, item.key)} style={{ width: '100%', background: 'transparent', border: 'none', color: '#e9edef', fontSize: '0.8125rem', padding: '0.7rem 0.875rem', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '0.625rem', textAlign: 'left' }} onMouseEnter={e => e.currentTarget.style.background = '#374151'} onMouseLeave={e => e.currentTarget.style.background = 'transparent'}>
+              {item.icon}
+              {item.label}
+            </button>
+          ))}
+        </div>
+      )}
+
       <style>{`
         @keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
         @keyframes slideIn { from { transform: translateX(100%); } to { transform: translateX(0); } }
       `}</style>
+
+      {showQuickReplies && (
+        <QuickRepliesModal
+          onSelect={(body) => { onDraftChange(body); setShowQuickReplies(false); }}
+          onClose={() => setShowQuickReplies(false)}
+        />
+      )}
     </div>
   );
 }
