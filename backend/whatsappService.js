@@ -27,6 +27,7 @@ const RECENT_CHAT_SYNC_LIMIT = 75;
 const RECENT_MESSAGE_SYNC_LIMIT = 80;
 const FULL_CHAT_SYNC_INTERVAL_SEC = 12 * 60 * 60;
 const historyFetchFailures = new Map();
+const refreshInFlight = new Map();
 const CHAT_LOAD_RETRY_ATTEMPTS = 4;
 const CHAT_LOAD_RETRY_DELAY_MS = 2000;
 
@@ -971,28 +972,44 @@ const initializeWhatsApp = async (io, retryCount = 0) => {
   });
 };
 
-// Background refresh: fetch latest messages from WA and emit to all sockets if new ones found
-const refreshChatMessagesInBackground = async (chatId, limit) => {
+// Background refresh: fetch latest messages from WA and emit to requesting socket if provided
+const refreshChatMessagesInBackground = async (chatId, limit, targetSocketId = null) => {
   const io = ioRef;
   if (!client || !io) return;
-  try {
-    const chat = await client.getChatById(chatId);
-    if (!chat) return;
-    const fetched = await chat.fetchMessages({ limit: Math.min(200, limit + 20) });
-    if (!Array.isArray(fetched) || fetched.length === 0) return;
-    const mapped = fetched.map(mapMessage).sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
-    cacheMessagesForChat(chatId, mapped);
-    saveMessagesBatch(mapped, chatId);
-    const page = mapped.slice(-limit);
-    io.emit('whatsapp:messages_refreshed', {
-      chatId,
-      messages: page,
-      hasMoreOlder: mapped.length > limit,
-      loaded: page.length
-    });
-  } catch (err) {
-    // Silent — DB data already served to client
-  }
+  if (refreshInFlight.has(chatId)) return;
+
+  const refreshPromise = (async () => {
+    try {
+      const chat = await client.getChatById(chatId);
+      if (!chat) return;
+      const fetched = await chat.fetchMessages({ limit: Math.min(200, limit + 20) });
+      if (!Array.isArray(fetched) || fetched.length === 0) return;
+      const mapped = fetched.map(mapMessage).sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
+      cacheMessagesForChat(chatId, mapped);
+      saveMessagesBatch(mapped, chatId);
+      const page = mapped.slice(-limit);
+
+      const payload = {
+        chatId,
+        messages: page,
+        hasMoreOlder: mapped.length > limit,
+        loaded: page.length,
+        refreshedAt: Date.now()
+      };
+
+      if (targetSocketId) {
+        io.to(targetSocketId).emit('whatsapp:messages_refreshed', payload);
+      } else {
+        io.emit('whatsapp:messages_refreshed', payload);
+      }
+    } catch (err) {
+      // Silent — DB data already served to client
+    } finally {
+      refreshInFlight.delete(chatId);
+    }
+  })();
+
+  refreshInFlight.set(chatId, refreshPromise);
 };
 
 // Fetch messages for a specific chat (called from server.js per socket)
@@ -1000,6 +1017,7 @@ const refreshChatMessagesInBackground = async (chatId, limit) => {
 const fetchChatMessages = async (chatId, options = {}) => {
   const limit = Number(options?.limit) || 40;
   const before = Math.max(0, Number(options?.before) || 0);
+  const refreshTargetSocketId = options?.refreshTargetSocketId || null;
 
   // DB-first: serve cached data immediately for initial loads, refresh async in background
   if (!client) {
@@ -1015,7 +1033,7 @@ const fetchChatMessages = async (chatId, options = {}) => {
 
     if (dbPage.messages.length > 0) {
       // Return cached data immediately; refresh from WhatsApp in the background
-      setImmediate(() => refreshChatMessagesInBackground(chatId, limit));
+      setImmediate(() => refreshChatMessagesInBackground(chatId, limit, refreshTargetSocketId));
       return dbPage;
     }
 

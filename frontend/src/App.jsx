@@ -208,6 +208,32 @@ export default function App() {
       }));
     });
 
+    socket.on('whatsapp:messages_refreshed', ({ chatId, messages, hasMoreOlder, loaded }) => {
+      setMessageMap((prev) => {
+        const dedup = new Map();
+        (messages || []).forEach((msg) => {
+          if (msg?.id) dedup.set(msg.id, msg);
+        });
+        return { ...prev, [chatId]: [...dedup.values()] };
+      });
+
+      setMessageMetaMap((prev) => {
+        const current = prev[chatId] || {};
+        if (current.loading) {
+          return prev;
+        }
+        return {
+          ...prev,
+          [chatId]: {
+            ...current,
+            hasMoreOlder: !!hasMoreOlder,
+            loaded: Number(loaded || 0),
+            initialized: true
+          }
+        };
+      });
+    });
+
     socket.on('whatsapp:new_message', (msg) => {
       const chatId = msg.fromMe ? msg.to : msg.from;
 

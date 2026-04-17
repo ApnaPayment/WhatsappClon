@@ -640,7 +640,8 @@ io.on('connection', (socket) => {
   socket.on('whatsapp:fetch_messages', async ({ chatId, limit, before = 0, mode = 'replace' }) => {
     const result = await fetchChatMessages(chatId, {
       limit: limit || 40,
-      before: before || 0
+      before: before || 0,
+      refreshTargetSocketId: socket.id
     });
     socket.emit('whatsapp:messages_loaded', {
       chatId,
