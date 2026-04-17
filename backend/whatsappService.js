@@ -17,6 +17,7 @@ let autoReplyEnabled = false;  // controlled by frontend toggle
 let avatarUrlCache = {};       // { [chatId]: { url, timestamp } }
 let chatsLoadPromise = null;
 let chatsLoadedAt = 0;
+let ioRef = null;              // module-level io reference for background tasks
 const messageCache = new Map();
 
 const CHAT_CACHE_TTL_MS = 60 * 1000;
@@ -272,6 +273,73 @@ const syncRecentChatConversations = async (io, recentChats = []) => {
 const primeRecentMessagesCache = async (io) => {
   const recentChats = getRecentCachedChats(Math.min(RECENT_CHAT_SYNC_LIMIT, 25));
   await syncRecentChatConversations(io, recentChats);
+};
+
+// ─── Background Sync (incremental, every 5 min) ───────────────────────────
+const BACKGROUND_SYNC_INTERVAL_MS = 5 * 60 * 1000;
+const BACKGROUND_SYNC_CHAT_LIMIT = 20;
+const BACKGROUND_SYNC_MSG_LIMIT = 30;
+let backgroundSyncTimer = null;
+
+const runBackgroundSync = async () => {
+  if (!client || currentStatus !== 'ready') return;
+  const io = ioRef;
+  const recentChats = getRecentCachedChats(BACKGROUND_SYNC_CHAT_LIMIT);
+
+  for (const cachedChat of recentChats) {
+    if (!client || currentStatus !== 'ready') break;
+    try {
+      const liveChat = await client.getChatById(cachedChat.id);
+      if (!liveChat) continue;
+      const mappedChat = mapChatSummary(liveChat);
+      const knownTs = Number(cachedChat.lastMessage?.timestamp || cachedChat.timestamp || 0);
+      const liveTs = Number(mappedChat.lastMessage?.timestamp || mappedChat.timestamp || 0);
+
+      if (liveTs > knownTs) {
+        refreshChatCacheEntry(mappedChat.id, mappedChat);
+        const fetched = await liveChat.fetchMessages({ limit: BACKGROUND_SYNC_MSG_LIMIT });
+        const mapped = fetched.map(mapMessage).filter((m) => (m.timestamp || 0) > knownTs);
+        if (mapped.length > 0) {
+          saveMessagesBatch(mapped, cachedChat.id);
+          cacheMessagesForChat(cachedChat.id, [...(messageCache.get(cachedChat.id) || []), ...mapped]);
+        }
+        if (io) io.emit('whatsapp:chat_updated', mappedChat);
+      }
+    } catch (err) {
+      // Per-chat failures are non-fatal
+    }
+    await new Promise((r) => setTimeout(r, 400)); // throttle between chats
+  }
+};
+
+const startBackgroundSync = () => {
+  if (backgroundSyncTimer) clearInterval(backgroundSyncTimer);
+  backgroundSyncTimer = setInterval(() => {
+    runBackgroundSync().catch((err) => console.error('Background sync error:', err.message));
+  }, BACKGROUND_SYNC_INTERVAL_MS);
+  console.log(`🔄 Background sync scheduled every ${BACKGROUND_SYNC_INTERVAL_MS / 1000}s.`);
+};
+
+// ─── Puppeteer Heartbeat ───────────────────────────────────────────────────
+const HEARTBEAT_INTERVAL_MS = 30 * 1000;
+let heartbeatTimer = null;
+
+const startHeartbeat = (io) => {
+  if (heartbeatTimer) clearInterval(heartbeatTimer);
+  heartbeatTimer = setInterval(async () => {
+    if (!client || currentStatus !== 'ready') return;
+    try {
+      if (!client.pupPage || client.pupPage.isClosed()) throw new Error('Puppeteer page is closed');
+      await client.pupPage.evaluate(() => true); // lightweight ping
+    } catch (err) {
+      console.error(`❌ Heartbeat failure: ${err.message}. Triggering recovery...`);
+      isLaunching = false;
+      currentStatus = 'disconnected';
+      if (backgroundSyncTimer) { clearInterval(backgroundSyncTimer); backgroundSyncTimer = null; }
+      io.emit('whatsapp:status', { status: 'disconnected', reason: 'Heartbeat failure — auto-recovering' });
+      initializeWhatsApp(io, 0);
+    }
+  }, HEARTBEAT_INTERVAL_MS);
 };
 
 const ensureChatsLoaded = async (force = false) => {
@@ -548,6 +616,8 @@ const logoutWhatsApp = async (io) => {
     chatsLoadPromise = null;
     chatsLoadedAt = cachedChatList.length > 0 ? Date.now() : 0;
     messageCache.clear();
+    if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
+    if (backgroundSyncTimer) { clearInterval(backgroundSyncTimer); backgroundSyncTimer = null; }
     
     io.emit('whatsapp:status', { status: 'disconnected' });
     io.emit('whatsapp:chats_loaded', { chats: [], hasMore: false, total: 0 });
@@ -564,6 +634,7 @@ const initializeWhatsApp = async (io, retryCount = 0) => {
     return;
   }
 
+  ioRef = io;
   console.log(`🔌 Starting WhatsApp background connection (Attempt ${retryCount + 1})...`);
   isLaunching = true;
   
@@ -746,6 +817,10 @@ const initializeWhatsApp = async (io, retryCount = 0) => {
       setTimeout(() => {
         syncAvatarsForBatch(firstPage.chats).catch(e => console.error('Sync process error:', e.message));
       }, 3000);
+
+      // Start background workers
+      startHeartbeat(io);
+      startBackgroundSync();
     } catch (err) {
       console.error('❌ Chat cache load failed:', err.message);
       io.emit('whatsapp:chats_loaded', { chats: [], hasMore: false, total: 0 });
@@ -768,6 +843,8 @@ const initializeWhatsApp = async (io, retryCount = 0) => {
     chatsLoadPromise = null;
     chatsLoadedAt = cachedChatList.length > 0 ? Date.now() : 0;
     messageCache.clear();
+    if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
+    if (backgroundSyncTimer) { clearInterval(backgroundSyncTimer); backgroundSyncTimer = null; }
     emitChatSyncProgress(io, { active: false, phase: 'disconnected', progress: 0, label: reason || 'WhatsApp disconnected.' });
     io.emit('whatsapp:status', { status: 'disconnected', reason });
   });
@@ -894,14 +971,57 @@ const initializeWhatsApp = async (io, retryCount = 0) => {
   });
 };
 
+// Background refresh: fetch latest messages from WA and emit to all sockets if new ones found
+const refreshChatMessagesInBackground = async (chatId, limit) => {
+  const io = ioRef;
+  if (!client || !io) return;
+  try {
+    const chat = await client.getChatById(chatId);
+    if (!chat) return;
+    const fetched = await chat.fetchMessages({ limit: Math.min(200, limit + 20) });
+    if (!Array.isArray(fetched) || fetched.length === 0) return;
+    const mapped = fetched.map(mapMessage).sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
+    cacheMessagesForChat(chatId, mapped);
+    saveMessagesBatch(mapped, chatId);
+    const page = mapped.slice(-limit);
+    io.emit('whatsapp:messages_refreshed', {
+      chatId,
+      messages: page,
+      hasMoreOlder: mapped.length > limit,
+      loaded: page.length
+    });
+  } catch (err) {
+    // Silent — DB data already served to client
+  }
+};
+
 // Fetch messages for a specific chat (called from server.js per socket)
 // `before` is the count of newest messages already loaded on the client.
 const fetchChatMessages = async (chatId, options = {}) => {
   const limit = Number(options?.limit) || 40;
   const before = Math.max(0, Number(options?.before) || 0);
+
+  // DB-first: serve cached data immediately for initial loads, refresh async in background
   if (!client) {
     return getMessagesPage(chatId, { limit, before });
   }
+
+  if (before <= 0) {
+    // Check in-memory cache first, then DB
+    const inMemory = messageCache.get(chatId) || [];
+    const dbPage = inMemory.length > 0
+      ? { messages: inMemory.slice(-limit), hasMoreOlder: inMemory.length > limit, loaded: Math.min(limit, inMemory.length) }
+      : getMessagesPage(chatId, { limit, before });
+
+    if (dbPage.messages.length > 0) {
+      // Return cached data immediately; refresh from WhatsApp in the background
+      setImmediate(() => refreshChatMessagesInBackground(chatId, limit));
+      return dbPage;
+    }
+
+    // No cached data — fall through to live fetch below
+  }
+
   try {
     const chat = await client.getChatById(chatId);
     if (!chat) {

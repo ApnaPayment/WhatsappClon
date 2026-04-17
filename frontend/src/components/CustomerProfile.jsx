@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Tag, Plus, X, Check, Pencil, Calendar, CheckCircle2, Users, Shield, ChevronDown, ChevronUp } from 'lucide-react';
+import { Tag, Plus, X, Check, Pencil, Calendar, CheckCircle2, Users, Shield } from 'lucide-react';
 import Avatar from './Avatar';
 
 const API = '';
@@ -294,7 +294,6 @@ export default function CustomerProfile({ contact, onClose, staffList = [], chat
   const [newRemark, setNewRemark] = useState('');
   const [showLabelPicker, setShowLabelPicker] = useState(false);
   const [groupMeta, setGroupMeta] = useState(chatMetadata);
-  const [groupExpanded, setGroupExpanded] = useState(true);
 
   useEffect(() => {
     if (!contact) return;
@@ -312,10 +311,6 @@ export default function CustomerProfile({ contact, onClose, staffList = [], chat
     if (!contact?.id || !contact.isGroup || chatMetadata) return;
     fetch(`${API}/api/chats/${encodeURIComponent(contact.id)}/metadata`).then(r => r.json()).then(setGroupMeta).catch(() => {});
   }, [contact?.id, contact?.isGroup, chatMetadata]);
-
-  useEffect(() => {
-    setGroupExpanded(true);
-  }, [contact?.id]);
 
   if (!contact) return null;
 
@@ -348,8 +343,6 @@ export default function CustomerProfile({ contact, onClose, staffList = [], chat
   const participantCount = groupMeta?.participants?.length || 0;
   const adminCount = groupMeta?.participants?.filter(p => p.isAdmin || p.isSuperAdmin)?.length || 0;
   const groupShortId = contact?.id ? String(contact.id).split('@')[0] : '';
-  const participantPreview = (groupMeta?.participants || []).slice(0, 5);
-  const hiddenParticipants = Math.max(participantCount - participantPreview.length, 0);
 
   const TABS = [
     { id: 'profile', label: 'Profile' },
@@ -414,52 +407,19 @@ export default function CustomerProfile({ contact, onClose, staffList = [], chat
           <div>
             {contact.isGroup && (
               <div style={{ marginBottom: '0.75rem', padding: '0.625rem 0.75rem', borderRadius: '0.5rem', border: '1px solid #2a3942', background: 'rgba(255,255,255,0.03)' }}>
-                <button
-                  onClick={() => setGroupExpanded(v => !v)}
-                  style={{ width: '100%', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem', background: 'transparent', border: 'none', padding: 0, marginBottom: groupExpanded ? '0.375rem' : 0, cursor: 'pointer' }}
-                >
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
-                    <Users size={14} color="#00a884" />
-                    <span style={{ fontSize: '0.72rem', color: '#00a884', textTransform: 'uppercase', letterSpacing: '0.5px', fontWeight: 600 }}>Group Details</span>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', marginBottom: '0.375rem' }}>
+                  <Users size={14} color="#00a884" />
+                  <span style={{ fontSize: '0.72rem', color: '#00a884', textTransform: 'uppercase', letterSpacing: '0.5px', fontWeight: 600 }}>Group Details</span>
+                </div>
+                <MetaRow icon={Users} label="Participants" value={`${participantCount} members`} />
+                <MetaRow icon={Shield} label="Admins" value={`${adminCount}`} />
+                <MetaRow label="Group ID" value={groupShortId || 'Unavailable'} />
+                {groupMeta?.description ? (
+                  <div style={{ marginTop: '0.45rem', paddingTop: '0.45rem', borderTop: '1px solid #2a3942' }}>
+                    <div style={{ fontSize: '0.72rem', color: '#8696a0', textTransform: 'uppercase', letterSpacing: '0.5px', marginBottom: '0.25rem' }}>Description</div>
+                    <div style={{ fontSize: '0.78rem', color: '#d1d7db', lineHeight: 1.45, wordBreak: 'break-word' }}>{groupMeta.description}</div>
                   </div>
-                  {groupExpanded ? <ChevronUp size={14} color="#8696a0" /> : <ChevronDown size={14} color="#8696a0" />}
-                </button>
-                {groupExpanded && (
-                  <>
-                    <MetaRow icon={Users} label="Participants" value={`${participantCount} members`} />
-                    <MetaRow icon={Shield} label="Admins" value={`${adminCount}`} />
-                    <MetaRow label="Group ID" value={groupShortId || 'Unavailable'} />
-
-                    {participantPreview.length > 0 && (
-                      <div style={{ marginTop: '0.45rem', paddingTop: '0.45rem', borderTop: '1px solid #2a3942' }}>
-                        <div style={{ fontSize: '0.72rem', color: '#8696a0', textTransform: 'uppercase', letterSpacing: '0.5px', marginBottom: '0.35rem' }}>Members Preview</div>
-                        <div style={{ display: 'flex', flexDirection: 'column', gap: '0.28rem' }}>
-                          {participantPreview.map(p => {
-                            const rawId = String(p?.id || '');
-                            const handle = rawId.split('@')[0] || 'Unknown';
-                            const isAdmin = !!(p?.isAdmin || p?.isSuperAdmin);
-                            return (
-                              <div key={rawId} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
-                                <span style={{ fontSize: '0.77rem', color: '#d1d7db', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{handle}</span>
-                                {isAdmin ? <span style={{ fontSize: '0.66rem', color: '#00a884', border: '1px solid #00a88460', borderRadius: '9999px', padding: '0.05rem 0.35rem', flexShrink: 0 }}>Admin</span> : null}
-                              </div>
-                            );
-                          })}
-                        </div>
-                        {hiddenParticipants > 0 && (
-                          <div style={{ fontSize: '0.72rem', color: '#8696a0', marginTop: '0.28rem' }}>+{hiddenParticipants} more members</div>
-                        )}
-                      </div>
-                    )}
-
-                    {groupMeta?.description ? (
-                      <div style={{ marginTop: '0.45rem', paddingTop: '0.45rem', borderTop: '1px solid #2a3942' }}>
-                        <div style={{ fontSize: '0.72rem', color: '#8696a0', textTransform: 'uppercase', letterSpacing: '0.5px', marginBottom: '0.25rem' }}>Description</div>
-                        <div style={{ fontSize: '0.78rem', color: '#d1d7db', lineHeight: 1.45, wordBreak: 'break-word' }}>{groupMeta.description}</div>
-                      </div>
-                    ) : null}
-                  </>
-                )}
+                ) : null}
               </div>
             )}
             <Field label="Company" value={profile.company} onEdit={v => saveField('company', v)} />

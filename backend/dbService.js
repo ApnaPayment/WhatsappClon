@@ -145,24 +145,12 @@ db.exec(`
     updated_at INTEGER
   );
 
-  CREATE TABLE IF NOT EXISTS auth_sessions (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    token_hash TEXT UNIQUE,
+  CREATE TABLE IF NOT EXISTS sessions (
+    token TEXT PRIMARY KEY,
     user_id INTEGER NOT NULL,
-    created_at INTEGER,
-    last_seen_at INTEGER,
-    expires_at INTEGER,
-    revoked_at INTEGER,
-    revoked_reason TEXT,
-    user_agent TEXT,
-    ip_address TEXT,
-    device_name TEXT
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
   );
-
-  CREATE INDEX IF NOT EXISTS idx_auth_sessions_user_id ON auth_sessions(user_id);
-  CREATE INDEX IF NOT EXISTS idx_auth_sessions_token_hash ON auth_sessions(token_hash);
-  CREATE INDEX IF NOT EXISTS idx_auth_sessions_revoked_at ON auth_sessions(revoked_at);
-  CREATE INDEX IF NOT EXISTS idx_auth_sessions_expires_at ON auth_sessions(expires_at);
 `);
 
 // 🔄 MIGRATIONS — safely add columns that may be missing from older DB files
@@ -726,6 +714,35 @@ const getEnhancedAnalytics = () => {
   };
 };
 
+// 🔐 SESSION OPERATIONS
+const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+const createDbSession = (userId, ttlMs = SESSION_TTL_MS) => {
+  const token = crypto.randomBytes(32).toString('hex');
+  const now = Date.now();
+  db.prepare('INSERT INTO sessions (token, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)')
+    .run(token, userId, now, now + ttlMs);
+  return token;
+};
+
+const destroyDbSession = (token) => {
+  if (!token) return;
+  db.prepare('DELETE FROM sessions WHERE token = ?').run(token);
+};
+
+const getDbSessionUser = (token) => {
+  if (!token) return null;
+  const now = Date.now();
+  const session = db.prepare('SELECT * FROM sessions WHERE token = ? AND expires_at > ?').get(token, now);
+  if (!session) return null;
+  return getUserById(session.user_id);
+};
+
+const cleanExpiredSessions = () => {
+  const deleted = db.prepare('DELETE FROM sessions WHERE expires_at <= ?').run(Date.now());
+  return deleted.changes;
+};
+
 // 👤 USER OPERATIONS
 const listUsers = () => db.prepare('SELECT * FROM users ORDER BY name').all().map(sanitizeUser);
 
@@ -741,110 +758,6 @@ const verifyUserCredentials = (username, password) => {
   if (!user || !user.is_active) return null;
   if (!comparePassword(password, user.password_salt, user.password_hash)) return null;
   return sanitizeUser(user);
-};
-
-// 🔐 PERSISTENT AUTH SESSION OPERATIONS
-const createAuthSession = ({ tokenHash, userId, expiresAt = null, userAgent = null, ipAddress = null, deviceName = null }) => {
-  const now = Math.floor(Date.now() / 1000);
-  const result = db.prepare(`
-    INSERT INTO auth_sessions (
-      token_hash, user_id, created_at, last_seen_at, expires_at, revoked_at, revoked_reason,
-      user_agent, ip_address, device_name
-    ) VALUES (?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?)
-  `).run(tokenHash, userId, now, now, expiresAt, userAgent, ipAddress, deviceName);
-
-  return db.prepare('SELECT * FROM auth_sessions WHERE id = ?').get(result.lastInsertRowid);
-};
-
-const getAuthSessionByTokenHash = (tokenHash) => {
-  const now = Math.floor(Date.now() / 1000);
-  return db.prepare(`
-    SELECT *
-    FROM auth_sessions
-    WHERE token_hash = ?
-      AND revoked_at IS NULL
-      AND (expires_at IS NULL OR expires_at > ?)
-  `).get(tokenHash, now) || null;
-};
-
-const touchAuthSession = (tokenHash) => {
-  const now = Math.floor(Date.now() / 1000);
-  db.prepare(`
-    UPDATE auth_sessions
-    SET last_seen_at = ?
-    WHERE token_hash = ?
-      AND revoked_at IS NULL
-      AND (expires_at IS NULL OR expires_at > ?)
-  `).run(now, tokenHash, now);
-};
-
-const revokeAuthSession = (tokenHash, reason = 'logout') => {
-  const now = Math.floor(Date.now() / 1000);
-  db.prepare(`
-    UPDATE auth_sessions
-    SET revoked_at = ?, revoked_reason = COALESCE(?, revoked_reason, 'logout')
-    WHERE token_hash = ?
-      AND revoked_at IS NULL
-  `).run(now, reason, tokenHash);
-};
-
-const revokeAuthSessionByIdForUser = (sessionId, userId, reason = 'manual_revoke') => {
-  const now = Math.floor(Date.now() / 1000);
-  const result = db.prepare(`
-    UPDATE auth_sessions
-    SET revoked_at = ?, revoked_reason = COALESCE(?, revoked_reason, 'manual_revoke')
-    WHERE id = ?
-      AND user_id = ?
-      AND revoked_at IS NULL
-  `).run(now, reason, sessionId, userId);
-  return result.changes > 0;
-};
-
-const revokeAllOtherAuthSessions = (userId, tokenHash, reason = 'logout_other_devices') => {
-  const now = Math.floor(Date.now() / 1000);
-  const result = db.prepare(`
-    UPDATE auth_sessions
-    SET revoked_at = ?, revoked_reason = COALESCE(?, revoked_reason, 'logout_other_devices')
-    WHERE user_id = ?
-      AND token_hash != ?
-      AND revoked_at IS NULL
-  `).run(now, reason, userId, tokenHash);
-  return result.changes;
-};
-
-const listAuthSessionsByUser = (userId) => {
-  const now = Math.floor(Date.now() / 1000);
-  return db.prepare(`
-    SELECT
-      id,
-      user_id,
-      created_at,
-      last_seen_at,
-      expires_at,
-      revoked_at,
-      revoked_reason,
-      user_agent,
-      ip_address,
-      device_name,
-      CASE
-        WHEN revoked_at IS NOT NULL THEN 0
-        WHEN expires_at IS NOT NULL AND expires_at <= ? THEN 0
-        ELSE 1
-      END AS is_active
-    FROM auth_sessions
-    WHERE user_id = ?
-    ORDER BY created_at DESC
-  `).all(now, userId);
-};
-
-const purgeRevokedExpiredAuthSessions = () => {
-  const now = Math.floor(Date.now() / 1000);
-  const result = db.prepare(`
-    DELETE FROM auth_sessions
-    WHERE revoked_at IS NOT NULL
-       OR (expires_at IS NOT NULL AND expires_at <= ?)
-  `).run(now);
-  return result.changes;
 };
 
 module.exports = {
@@ -906,13 +819,9 @@ module.exports = {
   getUserById,
   getUserByUsername,
   verifyUserCredentials,
-  // Persistent auth sessions
-  createAuthSession,
-  getAuthSessionByTokenHash,
-  touchAuthSession,
-  revokeAuthSession,
-  revokeAuthSessionByIdForUser,
-  revokeAllOtherAuthSessions,
-  listAuthSessionsByUser,
-  purgeRevokedExpiredAuthSessions,
+  // Sessions
+  createDbSession,
+  destroyDbSession,
+  getDbSessionUser,
+  cleanExpiredSessions,
 };

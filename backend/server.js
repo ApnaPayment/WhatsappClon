@@ -5,16 +5,7 @@ const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
 const { Server } = require('socket.io');
-const {
-  authenticate,
-  getSessionUser,
-  getSessionContext,
-  destroySession,
-  listSessionsForUser,
-  revokeSessionForUser,
-  revokeAllOtherSessionsForUser,
-  getSeededAdmins
-} = require('./authService');
+const { authenticate, getSessionUser, destroySession, getSeededAdmins } = require('./authService');
 
 const { 
   initializeWhatsApp, handleNewSocket, setAutoReply, 
@@ -80,11 +71,7 @@ app.get('/api/auth/bootstrap', (req, res) => {
 app.post('/api/auth/login', (req, res) => {
   const { username, password } = req.body || {};
   if (!username || !password) return res.status(400).json({ error: 'username and password required' });
-  const result = authenticate(username, password, {
-    userAgent: req.headers['user-agent'] || null,
-    ipAddress: req.ip || null,
-    deviceName: req.body?.deviceName || null,
-  });
+  const result = authenticate(username, password);
   if (!result) return res.status(401).json({ error: 'Invalid username or password' });
   res.json(result);
 });
@@ -108,13 +95,12 @@ app.use((req, res, next) => {
     return next();
   }
 
-  const authContext = getSessionContext(resolveBearerToken(req));
-  if (!authContext?.user) {
+  const user = getSessionUser(resolveBearerToken(req));
+  if (!user) {
     return res.status(401).json({ error: 'Unauthorized' });
   }
 
-  req.user = authContext.user;
-  req.authSession = authContext.session;
+  req.user = user;
   next();
 });
 
@@ -125,27 +111,6 @@ app.get('/api/auth/me', (req, res) => {
 app.post('/api/auth/logout', (req, res) => {
   destroySession(resolveBearerToken(req));
   res.json({ success: true });
-});
-
-app.get('/api/auth/sessions', (req, res) => {
-  const currentToken = resolveBearerToken(req);
-  const sessions = listSessionsForUser(req.user.id, currentToken);
-  res.json({ sessions });
-});
-
-app.post('/api/auth/sessions/:id/revoke', (req, res) => {
-  const sessionId = Number(req.params.id || 0);
-  if (!sessionId) return res.status(400).json({ error: 'Invalid session id' });
-
-  const revoked = revokeSessionForUser(req.user.id, sessionId);
-  if (!revoked) return res.status(404).json({ error: 'Session not found or already revoked' });
-  res.json({ success: true });
-});
-
-app.post('/api/auth/sessions/revoke-others', (req, res) => {
-  const currentToken = resolveBearerToken(req);
-  const revokedCount = revokeAllOtherSessionsForUser(req.user.id, currentToken);
-  res.json({ success: true, revokedCount });
 });
 
 app.get('/api/users', (req, res) => {
