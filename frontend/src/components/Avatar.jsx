@@ -23,21 +23,36 @@ function getInitials(name) {
   return name.trim().charAt(0).toUpperCase();
 }
 
-// Avoid repeated failed avatar requests during the same app session.
-const failedAvatarIds = new Set();
+// Avoid tight retry loops but allow recovery when backend/WA becomes ready later.
+const failedAvatarIds = new Map();
+const AVATAR_RETRY_COOLDOWN_MS = 60 * 1000;
 
 export default function Avatar({ id, name, size = 46, fontSize = '1rem' }) {
-  const [error, setError] = useState(() => failedAvatarIds.has(id));
+  const [error, setError] = useState(false);
   const [retryCount, setRetryCount] = useState(0);
   const safeId = String(id || 'unknown');
   const initials = getInitials(name || safeId.split('@')[0]);
   const color = COLORS[getHashCode(safeId) % COLORS.length];
 
   useEffect(() => {
-    const hasKnownFailure = failedAvatarIds.has(safeId);
-    setError(hasKnownFailure);
+    const failedAt = failedAvatarIds.get(safeId);
+    const inCooldown = Number.isFinite(failedAt) && (Date.now() - failedAt) < AVATAR_RETRY_COOLDOWN_MS;
+    if (!inCooldown) {
+      failedAvatarIds.delete(safeId);
+    }
+    setError(inCooldown);
     setRetryCount(0);
   }, [safeId]);
+
+  useEffect(() => {
+    if (!error) return undefined;
+    const timer = setTimeout(() => {
+      failedAvatarIds.delete(safeId);
+      setError(false);
+      setRetryCount((prev) => prev + 1);
+    }, AVATAR_RETRY_COOLDOWN_MS);
+    return () => clearTimeout(timer);
+  }, [error, safeId]);
 
   const containerStyle = {
     width: size,
@@ -61,10 +76,10 @@ export default function Avatar({ id, name, size = 46, fontSize = '1rem' }) {
         <img
           src={avatarUrl}
           onError={() => {
-            if (retryCount < 1) {
+            if (retryCount < 2) {
               setTimeout(() => setRetryCount(prev => prev + 1), 3000);
             } else {
-              failedAvatarIds.add(safeId);
+              failedAvatarIds.set(safeId, Date.now());
               setError(true);
             }
           }}

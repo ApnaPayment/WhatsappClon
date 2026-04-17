@@ -210,11 +210,16 @@ export default function App() {
 
     socket.on('whatsapp:messages_refreshed', ({ chatId, messages, hasMoreOlder, loaded }) => {
       setMessageMap((prev) => {
+        const existing = prev[chatId] || [];
         const dedup = new Map();
-        (messages || []).forEach((msg) => {
+
+        // Keep already loaded older history and merge refreshed recent messages on top.
+        [...existing, ...(messages || [])].forEach((msg) => {
           if (msg?.id) dedup.set(msg.id, msg);
         });
-        return { ...prev, [chatId]: [...dedup.values()] };
+
+        const merged = [...dedup.values()].sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
+        return { ...prev, [chatId]: merged };
       });
 
       setMessageMetaMap((prev) => {
@@ -227,7 +232,7 @@ export default function App() {
           [chatId]: {
             ...current,
             hasMoreOlder: !!hasMoreOlder,
-            loaded: Number(loaded || 0),
+            loaded: Math.max(Number(current.loaded || 0), Number(loaded || 0)),
             initialized: true
           }
         };
@@ -289,7 +294,7 @@ export default function App() {
     if (contacts.length > 0) return undefined;
 
     let attempts = 0;
-    const maxAttempts = 12;
+    const maxAttempts = 5;
 
     const tick = () => {
       attempts += 1;
@@ -303,7 +308,7 @@ export default function App() {
         return;
       }
       tick();
-    }, 2000);
+    }, 3000);
 
     return () => clearInterval(intervalId);
   }, [authReady, authToken, currentUser, waStatus, contacts.length]);
@@ -344,7 +349,7 @@ export default function App() {
     socketRef.current?.emit('whatsapp:set_auto_reply', { enabled: newState });
   };
 
-  const requestMessages = (chatId, { prepend = false } = {}) => {
+  const requestMessages = (chatId, { prepend = false, forceRefresh = false } = {}) => {
     const currentMeta = messageMetaMap[chatId] || { loaded: 0, hasMoreOlder: true, initialized: false };
     if (currentMeta.loading) return;
     if (prepend && !currentMeta.hasMoreOlder) return;
@@ -364,7 +369,8 @@ export default function App() {
       chatId,
       limit,
       before,
-      mode: prepend ? 'prepend' : 'replace'
+      mode: prepend ? 'prepend' : 'replace',
+      forceRefresh: !!forceRefresh
     });
   };
 

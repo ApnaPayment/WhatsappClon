@@ -301,7 +301,7 @@ export default function ConversationPane({ contact, messages, aiData, draft, onD
             <Avatar id={contact.id} name={contact.name} size={40} fontSize="0.875rem" />
             <div>
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                <div style={{ fontWeight: 600, fontSize: '0.9375rem', color: '#e9edef' }}>{contact.name || contact.id?.split('@')[0]}</div>
+                <div style={{ fontWeight: 600, fontSize: '0.9375rem', color: '#e9edef', maxWidth: '300px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{contact.name || contact.id?.split('@')[0]}</div>
                 <div style={{ 
                   fontSize: '0.65rem', padding: '1px 6px', borderRadius: '4px', 
                   background: ticket.status === 'resolved' ? '#00a88430' : '#8696a030', 
@@ -396,6 +396,26 @@ export default function ConversationPane({ contact, messages, aiData, draft, onD
           onScroll={handleMessageScroll}
           style={{ flex: 1, overflowY: 'auto', padding: '1rem', display: 'flex', flexDirection: 'column', gap: '0.625rem', backgroundImage: 'radial-gradient(rgba(0,168,132,0.03) 1px, transparent 1px)', backgroundSize: '30px 30px' }}
         >
+          {messageMeta?.initialized && messageMeta?.hasMoreOlder && (
+            <div style={{ textAlign: 'center', padding: '0.2rem 0 0.35rem' }}>
+              <button
+                onClick={() => contact?.id && onLoadOlderMessages?.(contact.id)}
+                disabled={!!messageMeta?.loading}
+                style={{
+                  border: '1px solid #3b4a54',
+                  background: messageMeta?.loading ? '#1f2d35' : '#24323a',
+                  color: messageMeta?.loading ? '#8fa0aa' : '#b8c5cc',
+                  borderRadius: '999px',
+                  fontSize: '0.72rem',
+                  padding: '0.33rem 0.75rem',
+                  cursor: messageMeta?.loading ? 'default' : 'pointer'
+                }}
+              >
+                {messageMeta?.loading ? 'Loading older messages...' : 'Load previous messages'}
+              </button>
+            </div>
+          )}
+
           {messageMeta?.loading && messageMeta?.initialized && (
             <div style={{ textAlign: 'center', color: '#8696a0', fontSize: '0.75rem', padding: '0.35rem 0' }}>
               Loading older messages...

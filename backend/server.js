@@ -143,10 +143,21 @@ app.get('/api/chats', async (req, res) => {
 
 app.get('/api/chats/:id/messages', async (req, res) => {
   try {
+    const shouldLogHistory = ['1', 'true', 'yes', 'on'].includes(String(process.env.DEBUG_HISTORY || '').toLowerCase());
+    const debugChatId = String(process.env.DEBUG_HISTORY_CHAT_ID || '').trim();
+    if (shouldLogHistory && (!debugChatId || debugChatId === req.params.id)) {
+      console.log(`[history-debug] chat=${req.params.id} stage=rest_request limit=${req.query.limit || 40} before=${req.query.before || 0}`);
+    }
+
     const result = await fetchChatMessages(req.params.id, {
       limit: req.query.limit || 40,
       before: req.query.before || 0
     });
+
+    if (shouldLogHistory && (!debugChatId || debugChatId === req.params.id)) {
+      console.log(`[history-debug] chat=${req.params.id} stage=rest_response returned=${(result.messages || []).length} hasMoreOlder=${!!result.hasMoreOlder} loaded=${Number(result.loaded || 0)}`);
+    }
+
     res.json(result);
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -637,12 +648,24 @@ io.on('connection', (socket) => {
   });
 
   // Frontend requests messages for a specific chat
-  socket.on('whatsapp:fetch_messages', async ({ chatId, limit, before = 0, mode = 'replace' }) => {
+  socket.on('whatsapp:fetch_messages', async ({ chatId, limit, before = 0, mode = 'replace', forceRefresh = false }) => {
+    const shouldLogHistory = ['1', 'true', 'yes', 'on'].includes(String(process.env.DEBUG_HISTORY || '').toLowerCase());
+    const debugChatId = String(process.env.DEBUG_HISTORY_CHAT_ID || '').trim();
+    if (shouldLogHistory && (!debugChatId || debugChatId === chatId)) {
+      console.log(`[history-debug] chat=${chatId} stage=socket_request socket=${socket.id} limit=${limit || 40} before=${before || 0} mode=${mode} forceRefresh=${!!forceRefresh}`);
+    }
+
     const result = await fetchChatMessages(chatId, {
       limit: limit || 40,
       before: before || 0,
-      refreshTargetSocketId: socket.id
+      refreshTargetSocketId: socket.id,
+      forceRefresh: !!forceRefresh
     });
+
+    if (shouldLogHistory && (!debugChatId || debugChatId === chatId)) {
+      console.log(`[history-debug] chat=${chatId} stage=socket_response socket=${socket.id} returned=${(result.messages || []).length} hasMoreOlder=${!!result.hasMoreOlder} loaded=${Number(result.loaded || 0)} mode=${mode}`);
+    }
+
     socket.emit('whatsapp:messages_loaded', {
       chatId,
       messages: result.messages || [],

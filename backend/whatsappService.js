@@ -2,7 +2,7 @@ const { Client, LocalAuth, MessageMedia } = require('whatsapp-web.js');
 const { processMessage } = require('./aiService');
 const { 
   saveMessage, saveMessagesBatch, saveChatsBatch, getCachedChats: getPersistedChats, getCachedChatsPage,
-  getRecentCachedChats, getMessagesPage, getSetting, setSetting, updateStatus, getTicket, updateTicket, 
+  getRecentCachedChats, hasMessagesForChat, getMessagesPage, getSetting, setSetting, updateStatus, getTicket, updateTicket, 
   getRemarksForChat, addRemark, getStaffList, saveStaffList 
 } = require('./dbService');
 const fs = require('fs');
@@ -23,13 +23,33 @@ const messageCache = new Map();
 const CHAT_CACHE_TTL_MS = 60 * 1000;
 const DEFAULT_CHAT_PAGE_SIZE = 50;
 const MAX_MESSAGE_CACHE = 250;
-const RECENT_CHAT_SYNC_LIMIT = 75;
 const RECENT_MESSAGE_SYNC_LIMIT = 80;
 const FULL_CHAT_SYNC_INTERVAL_SEC = 12 * 60 * 60;
+const MESSAGE_REFRESH_COOLDOWN_MS = 15000;
+const AVATAR_DEBUG_ENABLED = ['1', 'true', 'yes', 'on'].includes(String(process.env.DEBUG_AVATAR || '').toLowerCase());
 const historyFetchFailures = new Map();
 const refreshInFlight = new Map();
+const refreshLastRunAt = new Map();
 const CHAT_LOAD_RETRY_ATTEMPTS = 4;
 const CHAT_LOAD_RETRY_DELAY_MS = 2000;
+const DESTRUCTIVE_SESSION_REPAIR_RETRY = 3;
+const HISTORY_DEBUG_ENABLED = ['1', 'true', 'yes', 'on'].includes(String(process.env.DEBUG_HISTORY || '').toLowerCase());
+const HISTORY_DEBUG_CHAT_ID = String(process.env.DEBUG_HISTORY_CHAT_ID || '').trim();
+
+const shouldLogHistoryDebug = (chatId) => {
+  if (!HISTORY_DEBUG_ENABLED) return false;
+  if (!HISTORY_DEBUG_CHAT_ID) return true;
+  return String(chatId || '') === HISTORY_DEBUG_CHAT_ID;
+};
+
+const historyDebugLog = (chatId, stage, details = {}) => {
+  if (!shouldLogHistoryDebug(chatId)) return;
+  try {
+    console.log(`[history-debug] chat=${chatId} stage=${stage} ${JSON.stringify(details)}`);
+  } catch (_) {
+    console.log(`[history-debug] chat=${chatId} stage=${stage}`);
+  }
+};
 
 const getCachedChatsSnapshot = () => {
   try {
@@ -92,7 +112,7 @@ const mapMessage = (msg) => {
   const fromId = serializeChatId(msg?.from);
   const toId = serializeChatId(msg?.to);
   const authorId = serializeChatId(msg?.author);
-  const timestamp = msg?.timestamp || msg?._data?.t || Math.floor(Date.now() / 1000);
+  const timestamp = toUnixSeconds(msg?.timestamp || msg?._data?.t, Math.floor(Date.now() / 1000));
   const isAgent = !!(msg?.fromMe || checkIfStaff(authorId) || checkIfStaff(fromId));
 
   return {
@@ -112,9 +132,23 @@ const mapMessage = (msg) => {
   }; 
 };
 
+const resolveGroupName = (chat) => {
+  // For groups, prefer the explicit subject over formattedTitle which can be a participant list
+  if (chat?.isGroup) {
+    const subject = chat?.groupMetadata?.subject || chat?._data?.subject;
+    if (subject) return subject;
+  }
+  const title = chat?.formattedTitle || chat?.name || '';
+  // Detect participant-list fallback: long comma-separated strings are not real names
+  if (chat?.isGroup && title.length > 60 && (title.match(/,/g) || []).length > 3) {
+    return chat?.id?.user || serializeChatId(chat?.id);
+  }
+  return title || chat?.id?.user || serializeChatId(chat?.id);
+};
+
 const mapChatSummary = (chat) => ({
   id: serializeChatId(chat?.id),
-  name: chat?.formattedTitle || chat?.name || chat?.id?.user || serializeChatId(chat?.id),
+  name: resolveGroupName(chat),
   isGroup: !!chat?.isGroup,
   archived: !!chat?.archived,
   pinned: !!chat?.pinned,
@@ -130,10 +164,28 @@ const mapChatSummary = (chat) => ({
   } : null
 });
 
+const isConversationChatId = (chatId) => {
+  if (!chatId || typeof chatId !== 'string') return false;
+  return chatId.endsWith('@c.us') || chatId.endsWith('@g.us');
+};
+
+const isDetachedFrameError = (err) => {
+  const msg = String(err?.message || '').toLowerCase();
+  return msg.includes('detached frame') || msg.includes('execution context was destroyed');
+};
+
+const isChatLoadingRuntimeError = (err) => {
+  const msg = String(err?.message || '').toLowerCase();
+  return msg.includes('waitforchatloading') || msg.includes('cannot read properties of undefined');
+};
+
 const cacheMessagesForChat = (chatId, messages) => {
   if (!chatId || !Array.isArray(messages)) return;
   const deduped = new Map();
-  messages.forEach((message) => {
+  const existing = messageCache.get(chatId) || [];
+
+  // Merge with existing cache to avoid accidental history shrink when WA returns a short slice.
+  [...existing, ...messages].forEach((message) => {
     if (message?.id) deduped.set(message.id, message);
   });
   const merged = [...deduped.values()].sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
@@ -147,6 +199,21 @@ const mergeMessageIntoCache = (chatId, message) => {
   cacheMessagesForChat(chatId, [...existing, message]);
 };
 
+let _chatCacheDirty = false;
+let _chatCacheFlushTimer = null;
+const CHAT_CACHE_FLUSH_MS = 500;
+
+const scheduleChatCacheFlush = () => {
+  if (_chatCacheFlushTimer) return;
+  _chatCacheDirty = true;
+  _chatCacheFlushTimer = setTimeout(() => {
+    _chatCacheFlushTimer = null;
+    if (!_chatCacheDirty) return;
+    _chatCacheDirty = false;
+    cachedChatList.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+  }, CHAT_CACHE_FLUSH_MS);
+};
+
 const refreshChatCacheEntry = (chatId, partial) => {
   if (!chatId) return;
   const idx = cachedChatList.findIndex((item) => item.id === chatId);
@@ -155,7 +222,7 @@ const refreshChatCacheEntry = (chatId, partial) => {
   } else {
     cachedChatList[idx] = { ...cachedChatList[idx], ...partial };
   }
-  cachedChatList.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+  scheduleChatCacheFlush();
   const savedChat = cachedChatList.find((item) => item.id === chatId);
   if (savedChat) saveChatsBatch([savedChat]);
 };
@@ -189,25 +256,58 @@ const emitChatSyncProgress = (io, payload = {}) => {
 
 const loadChatsFromWhatsApp = async () => {
   let chats = [];
+  let bestChats = [];
 
   console.log('📚 Loading chat list from WhatsApp...');
 
   for (let attempt = 1; attempt <= CHAT_LOAD_RETRY_ATTEMPTS; attempt += 1) {
     chats = await client.getChats();
-    if (Array.isArray(chats) && chats.length > 0) break;
+    if (Array.isArray(chats) && chats.length > bestChats.length) {
+      bestChats = chats;
+    }
+
     if (attempt < CHAT_LOAD_RETRY_ATTEMPTS) {
-      console.warn(`⚠️ Chat list empty on attempt ${attempt}; retrying...`);
+      if (!Array.isArray(chats) || chats.length === 0) {
+        console.warn(`⚠️ Chat list empty on attempt ${attempt}; retrying...`);
+      }
       await new Promise((resolve) => setTimeout(resolve, CHAT_LOAD_RETRY_DELAY_MS));
     }
   }
 
-  cachedChatList = (chats || [])
+  const fetchedChats = (bestChats || [])
     .map(mapChatSummary)
     .filter((chat) => !!chat.id)
     .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+
+  const existingChats = getCachedChatsSnapshot();
+  const mergedById = new Map();
+
+  existingChats.forEach((chat) => {
+    if (chat?.id) mergedById.set(chat.id, chat);
+  });
+
+  fetchedChats.forEach((chat) => {
+    if (!chat?.id) return;
+    const existing = mergedById.get(chat.id);
+    mergedById.set(chat.id, {
+      ...(existing || {}),
+      ...chat,
+      // Preserve previous lastMessage if WA returns a sparse chat snapshot without one.
+      lastMessage: chat.lastMessage || existing?.lastMessage || null,
+      timestamp: Number(chat.timestamp || chat.lastMessage?.timestamp || existing?.timestamp || 0)
+    });
+  });
+
+  cachedChatList = [...mergedById.values()]
+    .filter((chat) => !!chat?.id)
+    .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+
   chatsLoadedAt = Date.now();
   persistChatCache(cachedChatList);
-  console.log(`💾 Cached ${cachedChatList.length} chats in DB.`);
+  if (fetchedChats.length < existingChats.length) {
+    console.warn(`⚠️ WhatsApp returned fewer chats than DB snapshot (${fetchedChats.length} < ${existingChats.length}); merged cache retained ${cachedChatList.length} chats.`);
+  }
+  console.log(`💾 Cached ${cachedChatList.length} chats in DB (fetched ${fetchedChats.length}).`);
   return cachedChatList;
 };
 
@@ -225,6 +325,12 @@ const syncRecentChatConversations = async (io, recentChats = []) => {
   for (let index = 0; index < recentChats.length; index += 1) {
     const cachedChat = recentChats[index];
     if (!client) break;
+    if (!isConversationChatId(cachedChat.id)) continue;
+
+    const alreadyPersisted = hasMessagesForChat(cachedChat.id);
+    if (cachedChat.isGroup && alreadyPersisted) {
+      continue;
+    }
 
     try {
       const liveChat = await client.getChatById(cachedChat.id);
@@ -235,10 +341,10 @@ const syncRecentChatConversations = async (io, recentChats = []) => {
 
       const knownTimestamp = Number(cachedChat.lastMessage?.timestamp || cachedChat.timestamp || 0);
       const liveTimestamp = Number(mappedChat.lastMessage?.timestamp || mappedChat.timestamp || 0);
-      if (liveTimestamp <= knownTimestamp) continue;
+      const shouldFetchMessages = (liveTimestamp > knownTimestamp) || !alreadyPersisted;
+      if (!shouldFetchMessages) continue;
 
-      const fetchedMessages = await liveChat.fetchMessages({ limit: RECENT_MESSAGE_SYNC_LIMIT });
-      const mappedMessages = fetchedMessages.map(mapMessage).sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
+      const mappedMessages = await fetchChatMessagesRobust(liveChat, mappedChat.id, RECENT_MESSAGE_SYNC_LIMIT);
       cacheMessagesForChat(mappedChat.id, mappedMessages);
       saveMessagesBatch(mappedMessages, mappedChat.id);
       historyFetchFailures.delete(mappedChat.id);
@@ -247,6 +353,13 @@ const syncRecentChatConversations = async (io, recentChats = []) => {
       historyFetchFailures.set(cachedChat.id, previousFailures + 1);
       if (previousFailures === 0) {
         console.warn(`⚠️ Recent sync skipped for ${cachedChat.id}: ${err.message}`);
+      }
+      if (isChatLoadingRuntimeError(err)) {
+        continue;
+      }
+      if (isDetachedFrameError(err)) {
+        console.warn('⚠️ Recent sync paused due to detached browser frame. Will continue on next cycle.');
+        break;
       }
     }
 
@@ -257,6 +370,9 @@ const syncRecentChatConversations = async (io, recentChats = []) => {
       total: recentChats.length,
       label: `Refreshing recent conversations (${index + 1}/${recentChats.length})...`
     });
+
+    // Throttle per-chat history fetches to keep browser context stable.
+    await new Promise((r) => setTimeout(r, 140));
   }
 
   if (io && cachedChatList.length > 0) {
@@ -271,42 +387,57 @@ const syncRecentChatConversations = async (io, recentChats = []) => {
   }
 };
 
+const STARTUP_SYNC_CAP = 75; // only sync the 75 most-recent chats on startup to stay within memory/time budget
+const BACKGROUND_SYNC_CHAT_CAP = 100;
+
 const primeRecentMessagesCache = async (io) => {
-  const recentChats = getRecentCachedChats(Math.min(RECENT_CHAT_SYNC_LIMIT, 25));
+  const recentChats = getRecentCachedChats(STARTUP_SYNC_CAP).filter((chat) => isConversationChatId(chat?.id));
   await syncRecentChatConversations(io, recentChats);
 };
 
 // ─── Background Sync (incremental, every 5 min) ───────────────────────────
 const BACKGROUND_SYNC_INTERVAL_MS = 5 * 60 * 1000;
-const BACKGROUND_SYNC_CHAT_LIMIT = 20;
 const BACKGROUND_SYNC_MSG_LIMIT = 30;
 let backgroundSyncTimer = null;
 
 const runBackgroundSync = async () => {
   if (!client || currentStatus !== 'ready') return;
   const io = ioRef;
-  const recentChats = getRecentCachedChats(BACKGROUND_SYNC_CHAT_LIMIT);
+  const recentChats = getRecentCachedChats(BACKGROUND_SYNC_CHAT_CAP).filter((chat) => isConversationChatId(chat?.id));
 
   for (const cachedChat of recentChats) {
     if (!client || currentStatus !== 'ready') break;
+    const alreadyPersisted = hasMessagesForChat(cachedChat.id);
+    if (cachedChat.isGroup && alreadyPersisted) {
+      continue;
+    }
     try {
       const liveChat = await client.getChatById(cachedChat.id);
       if (!liveChat) continue;
       const mappedChat = mapChatSummary(liveChat);
+      refreshChatCacheEntry(mappedChat.id, mappedChat);
       const knownTs = Number(cachedChat.lastMessage?.timestamp || cachedChat.timestamp || 0);
       const liveTs = Number(mappedChat.lastMessage?.timestamp || mappedChat.timestamp || 0);
+      const shouldFetchMessages = (liveTs > knownTs) || !alreadyPersisted;
 
-      if (liveTs > knownTs) {
-        refreshChatCacheEntry(mappedChat.id, mappedChat);
-        const fetched = await liveChat.fetchMessages({ limit: BACKGROUND_SYNC_MSG_LIMIT });
-        const mapped = fetched.map(mapMessage).filter((m) => (m.timestamp || 0) > knownTs);
-        if (mapped.length > 0) {
-          saveMessagesBatch(mapped, cachedChat.id);
-          cacheMessagesForChat(cachedChat.id, [...(messageCache.get(cachedChat.id) || []), ...mapped]);
+      if (shouldFetchMessages) {
+        const robustFetched = await fetchChatMessagesRobust(liveChat, cachedChat.id, BACKGROUND_SYNC_MSG_LIMIT);
+        const mapped = robustFetched.filter((m) => (m.timestamp || 0) > knownTs);
+        if (mapped.length > 0 || !alreadyPersisted) {
+          const payload = mapped.length > 0 ? mapped : robustFetched;
+          saveMessagesBatch(payload, cachedChat.id);
+          cacheMessagesForChat(cachedChat.id, [...(messageCache.get(cachedChat.id) || []), ...payload]);
         }
         if (io) io.emit('whatsapp:chat_updated', mappedChat);
       }
     } catch (err) {
+      if (isChatLoadingRuntimeError(err)) {
+        continue;
+      }
+      if (isDetachedFrameError(err)) {
+        console.warn('⚠️ Background sync paused due to detached browser frame. Will retry next interval.');
+        break;
+      }
       // Per-chat failures are non-fatal
     }
     await new Promise((r) => setTimeout(r, 400)); // throttle between chats
@@ -453,11 +584,19 @@ const toSerializedId = (value) => {
   return String(value);
 };
 
+const toUnixSeconds = (value, fallback = null) => {
+  const numeric = Number(value);
+  if (!Number.isFinite(numeric) || numeric <= 0) {
+    return fallback;
+  }
+  return numeric > 1e12 ? Math.floor(numeric / 1000) : Math.floor(numeric);
+};
+
 const buildSyntheticLastMessage = (chatId) => {
   const cached = cachedChatList.find((item) => item.id === chatId);
   if (!cached?.lastMessage?.body && !cached?.lastMessage?.timestamp) return null;
 
-  const ts = Number(cached.lastMessage?.timestamp || cached.timestamp || Math.floor(Date.now() / 1000));
+  const ts = toUnixSeconds(cached.lastMessage?.timestamp || cached.timestamp, Math.floor(Date.now() / 1000));
   return {
     id: `synthetic:${chatId}:${ts}`,
     body: cached.lastMessage?.body || '',
@@ -529,8 +668,34 @@ const fetchMessagesViaStore = async (chatId, totalToFetch) => {
     from: toSerializedId(msg.from),
     to: toSerializedId(msg.to),
     author: toSerializedId(msg.author),
+    timestamp: toUnixSeconds(msg.timestamp, 0),
     summary: msg.body || summarizeMessage(msg)
   }));
+};
+
+const fetchChatMessagesRobust = async (chat, chatId, limit) => {
+  const safeLimit = Math.min(5000, Math.max(1, Number(limit) || 50));
+
+  try {
+    const fetched = await chat.fetchMessages({ limit: safeLimit });
+    return (Array.isArray(fetched) ? fetched : [])
+      .map(mapMessage)
+      .sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
+  } catch (err) {
+    try {
+      await chat.syncHistory();
+      const retried = await chat.fetchMessages({ limit: safeLimit });
+      return (Array.isArray(retried) ? retried : [])
+        .map(mapMessage)
+        .sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
+    } catch (retryErr) {
+      const fromStore = await fetchMessagesViaStore(chatId, safeLimit);
+      if (Array.isArray(fromStore) && fromStore.length > 0) {
+        return fromStore.sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
+      }
+      throw retryErr;
+    }
+  }
 };
 
 // Helper to check if a sender is a staff member
@@ -652,9 +817,10 @@ const initializeWhatsApp = async (io, retryCount = 0) => {
     client = null;
   }
 
-  // 🧹 HARD CLEANUP: Clear locks and corrupted browser artifacts
+  // Clear stale locks on every restart, but preserve session storage unless repeated startup repair is needed.
   try {
     const sessionPath = path.join(__dirname, '.wwebjs_auth', 'session');
+    const shouldRunDestructiveRepair = retryCount >= DESTRUCTIVE_SESSION_REPAIR_RETRY;
     const lockFiles = [
       path.join(sessionPath, 'SingletonLock'),
       path.join(sessionPath, 'Default', 'SingletonLock'),
@@ -669,19 +835,20 @@ const initializeWhatsApp = async (io, retryCount = 0) => {
       }
     });
 
-    // 🚀 DEEP CLEANUP: Remove corrupted browser-level data that causes boot hangs
-    const corruptDirs = [
-      path.join(sessionPath, 'Default', 'Service Worker'),
-      path.join(sessionPath, 'Default', 'Cache Storage'),
-      path.join(sessionPath, 'Default', 'IndexedDB') // Sometimes necessary if DB is locked
-    ];
+    if (shouldRunDestructiveRepair) {
+      console.warn('⚠️ Repeated startup failures detected. Running destructive browser cache repair while preserving auth data.');
+      const repairDirs = [
+        path.join(sessionPath, 'Default', 'Service Worker'),
+        path.join(sessionPath, 'Default', 'Cache Storage')
+      ];
 
-    corruptDirs.forEach(d => {
-      if (fs.existsSync(d)) {
-        console.log(`🧹 Purging corrupted directory: ${path.basename(d)}`);
-        try { fs.rmSync(d, { recursive: true, force: true }); } catch (e) {}
-      }
-    });
+      repairDirs.forEach(d => {
+        if (fs.existsSync(d)) {
+          console.log(`🧹 Purging repair directory: ${path.basename(d)}`);
+          try { fs.rmSync(d, { recursive: true, force: true }); } catch (e) {}
+        }
+      });
+    }
 
     const { exec } = require('child_process');
     // Kill stale browser processes across Linux/macOS names to avoid userDataDir lock errors.
@@ -814,10 +981,6 @@ const initializeWhatsApp = async (io, retryCount = 0) => {
         total: firstPage.total,
         label: `Chats ready (${firstPage.total} total).`
       });
-
-      setTimeout(() => {
-        syncAvatarsForBatch(firstPage.chats).catch(e => console.error('Sync process error:', e.message));
-      }, 3000);
 
       // Start background workers
       startHeartbeat(io);
@@ -973,15 +1136,21 @@ const initializeWhatsApp = async (io, retryCount = 0) => {
 };
 
 // Background refresh: fetch latest messages from WA and emit to requesting socket if provided
-const refreshChatMessagesInBackground = async (chatId, limit, targetSocketId = null) => {
+const refreshChatMessagesInBackground = async (chatId, limit, targetSocketId = null, forceRefresh = false) => {
   const io = ioRef;
   if (!client || !io) return;
+
+  const now = Date.now();
+  const lastRunAt = refreshLastRunAt.get(chatId) || 0;
+  if (!forceRefresh && (now - lastRunAt) < MESSAGE_REFRESH_COOLDOWN_MS) return;
+
   if (refreshInFlight.has(chatId)) return;
 
   const refreshPromise = (async () => {
     try {
       const chat = await client.getChatById(chatId);
       if (!chat) return;
+      refreshLastRunAt.set(chatId, Date.now());
       const fetched = await chat.fetchMessages({ limit: Math.min(200, limit + 20) });
       if (!Array.isArray(fetched) || fetched.length === 0) return;
       const mapped = fetched.map(mapMessage).sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
@@ -1018,23 +1187,64 @@ const fetchChatMessages = async (chatId, options = {}) => {
   const limit = Number(options?.limit) || 40;
   const before = Math.max(0, Number(options?.before) || 0);
   const refreshTargetSocketId = options?.refreshTargetSocketId || null;
+  const forceRefresh = !!options?.forceRefresh;
+
+  historyDebugLog(chatId, 'request_start', {
+    limit,
+    before,
+    forceRefresh,
+    viaSocket: !!refreshTargetSocketId,
+    hasClient: !!client
+  });
 
   // DB-first: serve cached data immediately for initial loads, refresh async in background
   if (!client) {
-    return getMessagesPage(chatId, { limit, before });
+    const dbOnly = getMessagesPage(chatId, { limit, before });
+    historyDebugLog(chatId, 'return_db_only_no_client', {
+      messages: dbOnly.messages?.length || 0,
+      hasMoreOlder: !!dbOnly.hasMoreOlder,
+      loaded: Number(dbOnly.loaded || 0)
+    });
+    return dbOnly;
   }
 
   if (before <= 0) {
-    // Check in-memory cache first, then DB
+    // Use both in-memory and DB snapshots; prefer whichever is richer.
     const inMemory = messageCache.get(chatId) || [];
-    const dbPage = inMemory.length > 0
-      ? { messages: inMemory.slice(-limit), hasMoreOlder: inMemory.length > limit, loaded: Math.min(limit, inMemory.length) }
-      : getMessagesPage(chatId, { limit, before });
+    const memoryPage = {
+      messages: inMemory.slice(-limit),
+      hasMoreOlder: inMemory.length > limit,
+      loaded: Math.min(limit, inMemory.length)
+    };
+    const dbPage = getMessagesPage(chatId, { limit, before });
+    const preferredPage = (dbPage.messages.length >= memoryPage.messages.length) ? dbPage : memoryPage;
 
-    if (dbPage.messages.length > 0) {
+    historyDebugLog(chatId, 'initial_cache_probe', {
+      inMemoryCount: inMemory.length,
+      memoryPageCount: memoryPage.messages?.length || 0,
+      dbPageCount: dbPage.messages?.length || 0,
+      dbHasMoreOlder: !!dbPage.hasMoreOlder,
+      dbLoaded: Number(dbPage.loaded || 0)
+    });
+
+    if (preferredPage.messages.length > 0) {
       // Return cached data immediately; refresh from WhatsApp in the background
-      setImmediate(() => refreshChatMessagesInBackground(chatId, limit, refreshTargetSocketId));
-      return dbPage;
+      setImmediate(() => refreshChatMessagesInBackground(chatId, limit, refreshTargetSocketId, forceRefresh));
+
+      // Cache can be partial (especially before deep history sync), so allow one older-page probe.
+      const shouldProbeOlder = !preferredPage.hasMoreOlder;
+      const cachedResponse = shouldProbeOlder
+        ? { ...preferredPage, hasMoreOlder: true }
+        : preferredPage;
+
+      historyDebugLog(chatId, 'return_cached_page_with_background_refresh', {
+        source: preferredPage === dbPage ? 'db' : 'memory',
+        messages: preferredPage.messages?.length || 0,
+        hasMoreOlder: !!cachedResponse.hasMoreOlder,
+        loaded: Number(cachedResponse.loaded || 0),
+        probeOlderEnabled: shouldProbeOlder
+      });
+      return cachedResponse;
     }
 
     // No cached data — fall through to live fetch below
@@ -1044,30 +1254,86 @@ const fetchChatMessages = async (chatId, options = {}) => {
     const chat = await client.getChatById(chatId);
     if (!chat) {
       const fromDb = getMessagesPage(chatId, { limit, before });
-      if (fromDb.messages.length > 0) return fromDb;
-      if (before > 0) return emptyMessagesPage(before);
+      if (fromDb.messages.length > 0) {
+        historyDebugLog(chatId, 'return_db_chat_missing', {
+          messages: fromDb.messages?.length || 0,
+          hasMoreOlder: !!fromDb.hasMoreOlder,
+          loaded: Number(fromDb.loaded || 0)
+        });
+        return fromDb;
+      }
+      if (before > 0) {
+        historyDebugLog(chatId, 'return_empty_chat_missing', { before });
+        return emptyMessagesPage(before);
+      }
       const synthetic = buildSyntheticLastMessage(chatId);
-      return synthetic ? { messages: [synthetic], hasMoreOlder: false, loaded: 1 } : emptyMessagesPage(0);
+      if (synthetic) {
+        historyDebugLog(chatId, 'return_synthetic_chat_missing', { loaded: 1 });
+        return { messages: [synthetic], hasMoreOlder: false, loaded: 1 };
+      }
+      historyDebugLog(chatId, 'return_empty_chat_missing_no_synthetic', { loaded: 0 });
+      return emptyMessagesPage(0);
     }
     const safeLimit = Math.min(200, Math.max(1, Number(limit) || 40));
-    const safeBefore = Math.min(5000, before);
-    const totalToFetch = Math.min(5000, safeBefore + safeLimit);
+    const safeBefore = Math.max(0, before);
+    const totalToFetch = safeBefore + safeLimit;
 
     let fetchedMessages;
     try {
       fetchedMessages = await chat.fetchMessages({ limit: totalToFetch });
+      historyDebugLog(chatId, 'live_fetch_ok', { totalToFetch, fetchedCount: Array.isArray(fetchedMessages) ? fetchedMessages.length : 0 });
     } catch (err) {
       try {
         await chat.syncHistory();
         fetchedMessages = await chat.fetchMessages({ limit: totalToFetch });
+        historyDebugLog(chatId, 'live_fetch_after_sync_ok', { totalToFetch, fetchedCount: Array.isArray(fetchedMessages) ? fetchedMessages.length : 0 });
       } catch (retryErr) {
         fetchedMessages = await fetchMessagesViaStore(chatId, totalToFetch);
+        historyDebugLog(chatId, 'live_fetch_from_store', { totalToFetch, fetchedCount: Array.isArray(fetchedMessages) ? fetchedMessages.length : 0 });
         if (!Array.isArray(fetchedMessages) || fetchedMessages.length === 0) {
           throw retryErr;
         }
       }
     }
-    const mappedMessages = fetchedMessages.map(mapMessage).sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
+    let mappedMessages = fetchedMessages.map(mapMessage).sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
+
+    if (safeBefore > 0 && mappedMessages.length < totalToFetch) {
+      let previousLength = mappedMessages.length;
+
+      for (let attempt = 0; attempt < 3 && mappedMessages.length < totalToFetch; attempt += 1) {
+        try {
+          await chat.syncHistory();
+          historyDebugLog(chatId, 'sync_attempt', { attempt: attempt + 1, needed: totalToFetch, current: mappedMessages.length });
+        } catch (syncErr) {
+          historyDebugLog(chatId, 'sync_attempt_failed', { attempt: attempt + 1, error: syncErr?.message || 'sync_error' });
+          break;
+        }
+
+        let attemptMessages = [];
+        try {
+          const synced = await chat.fetchMessages({ limit: totalToFetch });
+          attemptMessages = (Array.isArray(synced) ? synced : [])
+            .map(mapMessage)
+            .sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
+        } catch (syncFetchErr) {
+          const fromStore = await fetchMessagesViaStore(chatId, totalToFetch);
+          attemptMessages = (Array.isArray(fromStore) ? fromStore : [])
+            .sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
+        }
+
+        if (attemptMessages.length > mappedMessages.length) {
+          mappedMessages = attemptMessages;
+          historyDebugLog(chatId, 'sync_attempt_grew_history', { attempt: attempt + 1, newCount: mappedMessages.length });
+        }
+
+        if (mappedMessages.length <= previousLength) {
+          historyDebugLog(chatId, 'sync_attempt_no_growth_stop', { attempt: attempt + 1, count: mappedMessages.length });
+          break;
+        }
+        previousLength = mappedMessages.length;
+      }
+    }
+
     cacheMessagesForChat(chatId, mappedMessages);
 
     let pageResult;
@@ -1093,6 +1359,14 @@ const fetchChatMessages = async (chatId, options = {}) => {
 
     if (pageResult.messages.length > 0) {
       saveMessagesBatch(pageResult.messages, chatId);
+      historyDebugLog(chatId, 'return_live_page', {
+        totalMapped: mappedMessages.length,
+        returned: pageResult.messages.length,
+        hasMoreOlder: !!pageResult.hasMoreOlder,
+        loaded: Number(pageResult.loaded || 0),
+        before: safeBefore,
+        limit: safeLimit
+      });
     } else if (safeBefore <= 0) {
       const synthetic = buildSyntheticLastMessage(chatId);
       if (synthetic) {
@@ -1101,6 +1375,7 @@ const fetchChatMessages = async (chatId, options = {}) => {
           hasMoreOlder: false,
           loaded: 1
         };
+        historyDebugLog(chatId, 'return_live_synthetic', { loaded: 1 });
       }
     }
 
@@ -1115,12 +1390,21 @@ const fetchChatMessages = async (chatId, options = {}) => {
     }
     const dbFallback = getMessagesPage(chatId, { limit, before });
     if (dbFallback.messages.length > 0) {
+      historyDebugLog(chatId, 'return_db_fallback', {
+        error: err?.message || 'unknown_error',
+        messages: dbFallback.messages?.length || 0,
+        hasMoreOlder: !!dbFallback.hasMoreOlder,
+        loaded: Number(dbFallback.loaded || 0)
+      });
       return dbFallback;
     }
 
     if (before <= 0) {
       const synthetic = buildSyntheticLastMessage(chatId);
       if (synthetic) {
+        historyDebugLog(chatId, 'return_synthetic_fallback', {
+          error: err?.message || 'unknown_error'
+        });
         return {
           messages: [synthetic],
           hasMoreOlder: false,
@@ -1133,6 +1417,13 @@ const fetchChatMessages = async (chatId, options = {}) => {
     if (before > 0) {
       const cutIndex = Math.max(0, fallback.length - before);
       const olderChunk = fallback.slice(Math.max(0, cutIndex - limit), cutIndex);
+      historyDebugLog(chatId, 'return_memory_fallback_prepend', {
+        error: err?.message || 'unknown_error',
+        fallbackCount: fallback.length,
+        returned: olderChunk.length,
+        hasMoreOlder: Math.max(0, cutIndex - limit) > 0,
+        loaded: before + olderChunk.length
+      });
       return {
         messages: olderChunk,
         hasMoreOlder: Math.max(0, cutIndex - limit) > 0,
@@ -1140,6 +1431,13 @@ const fetchChatMessages = async (chatId, options = {}) => {
       };
     }
     const firstPage = fallback.slice(-Math.max(1, Number(limit) || 40));
+    historyDebugLog(chatId, 'return_memory_fallback_first_page', {
+      error: err?.message || 'unknown_error',
+      fallbackCount: fallback.length,
+      returned: firstPage.length,
+      hasMoreOlder: fallback.length > firstPage.length,
+      loaded: firstPage.length
+    });
     return {
       messages: firstPage,
       hasMoreOlder: fallback.length > firstPage.length,
@@ -1214,45 +1512,190 @@ const sendMedia = async (chatId, filePath, fileName, caption) => {
 };
 
 const getProfilePic = async (id) => {
-  if (!client || !client.pupPage || client.pupPage.isClosed()) return null;
+  if (!client) {
+    if (AVATAR_DEBUG_ENABLED) console.log(`[avatar-debug] ${id} no_client`);
+    return null;
+  }
   const now = Date.now();
   if (avatarUrlCache[id] && (now - avatarUrlCache[id].timestamp < 6 * 60 * 60 * 1000)) {
+    if (AVATAR_DEBUG_ENABLED) console.log(`[avatar-debug] ${id} cache_hit`);
     return avatarUrlCache[id].url;
   }
   
   try {
     let lookupId = id;
     if (!id.includes('@')) lookupId = `${id}@c.us`;
-    
-    // Safety check on page
-    if (client.pupPage.isClosed()) return null;
 
-    const base64Data = await client.pupPage.evaluate(async (cid) => {
+    const extractThumbUrl = (entity) => {
+      const thumb = entity?.profilePicThumbObj || entity?.profilePicThumb || entity?._data?.profilePicThumbObj || null;
+      return thumb?.eurl || thumb?.imgFull || thumb?.img || null;
+    };
+
+    if (AVATAR_DEBUG_ENABLED) console.log(`[avatar-debug] ${id} lookup=${lookupId} begin`);
+
+    // Primary path: resolve contact from chat and fetch via contact API.
+    let profilePicUrl = null;
+    try {
+      const chat = await client.getChatById(lookupId);
+      if (AVATAR_DEBUG_ENABLED) console.log(`[avatar-debug] ${id} getChatById=${!!chat}`);
+      if (chat) {
+        profilePicUrl = extractThumbUrl(chat);
+        if (AVATAR_DEBUG_ENABLED) console.log(`[avatar-debug] ${id} from_chat_thumb=${!!profilePicUrl}`);
+
+        const contact = await chat.getContact();
+        if (AVATAR_DEBUG_ENABLED) console.log(`[avatar-debug] ${id} chat.getContact=${!!contact}`);
+        if (!profilePicUrl) {
+          profilePicUrl = extractThumbUrl(contact);
+          if (AVATAR_DEBUG_ENABLED) console.log(`[avatar-debug] ${id} from_chat_contact_thumb=${!!profilePicUrl}`);
+        }
+        if (contact?.getProfilePicUrl) {
+          const fromApi = await contact.getProfilePicUrl();
+          if (fromApi) profilePicUrl = fromApi;
+          if (AVATAR_DEBUG_ENABLED) console.log(`[avatar-debug] ${id} from_chat_contact=${!!fromApi}`);
+        }
+      }
+    } catch (err) {
+      if (AVATAR_DEBUG_ENABLED) console.log(`[avatar-debug] ${id} from_chat_contact_error=${err?.message || 'unknown'}`);
+    }
+
+    // Secondary path: direct contact lookup.
+    if (!profilePicUrl) {
       try {
-        if (!window.Store || !window.Store.ProfilePic || !window.Store.WidFactory) return null;
-        const wid = window.Store.WidFactory.createWid(cid);
-        
-        let pic = await window.Store.ProfilePic.requestProfilePicFromServer(wid);
-        if (!pic) pic = await window.Store.ProfilePic.profilePicFind(wid);
-        
-        const url = pic ? (pic.eurl || pic.img || pic.imgFull) : null;
-        if (!url) return null;
+        const contact = await client.getContactById(lookupId);
+        if (AVATAR_DEBUG_ENABLED) console.log(`[avatar-debug] ${id} getContactById=${!!contact}`);
+        profilePicUrl = extractThumbUrl(contact);
+        if (AVATAR_DEBUG_ENABLED) console.log(`[avatar-debug] ${id} from_direct_contact_thumb=${!!profilePicUrl}`);
+        if (contact?.getProfilePicUrl) {
+          const fromApi = await contact.getProfilePicUrl();
+          if (fromApi) profilePicUrl = fromApi;
+          if (AVATAR_DEBUG_ENABLED) console.log(`[avatar-debug] ${id} from_direct_contact=${!!fromApi}`);
+        }
+      } catch (err) {
+        if (AVATAR_DEBUG_ENABLED) console.log(`[avatar-debug] ${id} from_direct_contact_error=${err?.message || 'unknown'}`);
+      }
+    }
 
-        const response = await fetch(url);
-        const blob = await response.blob();
-        return await new Promise((resolve) => {
-          const reader = new FileReader();
-          reader.onloadend = () => resolve(reader.result);
-          reader.readAsDataURL(blob);
-        });
+    // Tertiary path: client helper (available in some whatsapp-web.js builds).
+    if (!profilePicUrl && typeof client.getProfilePicUrl === 'function') {
+      profilePicUrl = await client.getProfilePicUrl(lookupId).catch(() => null);
+      if (AVATAR_DEBUG_ENABLED) console.log(`[avatar-debug] ${id} from_client_helper=${!!profilePicUrl}`);
+    }
+
+    if (profilePicUrl) {
+      avatarUrlCache[id] = { url: profilePicUrl, timestamp: now };
+      if (AVATAR_DEBUG_ENABLED) console.log(`[avatar-debug] ${id} success`);
+      return profilePicUrl;
+    }
+
+    // Fallback path: in-page Store API for environments where getProfilePicUrl is unavailable.
+    if (!client.pupPage || client.pupPage.isClosed()) {
+      if (AVATAR_DEBUG_ENABLED) console.log(`[avatar-debug] ${id} no_puppeteer_page_for_fallback`);
+      return null;
+    }
+
+    const fallbackValue = await client.pupPage.evaluate(async (cid) => {
+      try {
+        if (window.WWebJS) {
+          try {
+            if (typeof window.WWebJS.getProfilePicThumbToBase64 === 'function') {
+              const b64 = await window.WWebJS.getProfilePicThumbToBase64(cid);
+              if (b64 && typeof b64 === 'string') return b64;
+            }
+          } catch (_) {}
+
+          try {
+            if (typeof window.WWebJS.getProfilePicUrl === 'function') {
+              const url = await window.WWebJS.getProfilePicUrl(cid);
+              if (url && typeof url === 'string') return url;
+            }
+          } catch (_) {}
+        }
+
+        if (!window.Store) return null;
+
+        const toUrl = (obj) => {
+          if (!obj) return null;
+          if (typeof obj === 'string') return obj;
+          if (Array.isArray(obj)) {
+            for (const item of obj) {
+              const nested = toUrl(item);
+              if (nested) return nested;
+            }
+            return null;
+          }
+          return obj.eurl || obj.imgFull || obj.img || obj.url || null;
+        };
+
+        const widFactory = window.Store.WidFactory || {};
+        const wid =
+          (typeof widFactory.createWid === 'function' && widFactory.createWid(cid)) ||
+          (typeof widFactory.createUserWid === 'function' && widFactory.createUserWid(cid)) ||
+          cid;
+
+        let chat = null;
+        try {
+          chat = window.Store.Chat?.get?.(cid) || null;
+          if (!chat && typeof window.Store.Chat?.find === 'function') {
+            chat = await window.Store.Chat.find(cid);
+          }
+        } catch (_) {}
+
+        if (chat && typeof window.Store.Cmd?.openChatAt === 'function') {
+          try { await window.Store.Cmd.openChatAt(chat); } catch (_) {}
+          try { await new Promise((resolve) => setTimeout(resolve, 200)); } catch (_) {}
+        }
+
+        // Prefer already available thumb objects on chat/contact.
+        let directThumbUrl = toUrl(chat?.profilePicThumbObj) || toUrl(chat?.contact?.profilePicThumbObj);
+        if (!directThumbUrl) {
+          try {
+            const contactModel =
+              window.Store.Contact?.get?.(wid) ||
+              window.Store.Contact?.get?.(cid) ||
+              (typeof window.Store.Contact?.find === 'function' ? await window.Store.Contact.find(wid) : null) ||
+              (typeof window.Store.Contact?.find === 'function' ? await window.Store.Contact.find(cid) : null);
+            directThumbUrl = toUrl(contactModel?.profilePicThumbObj) || toUrl(contactModel?.profilePicThumb);
+          } catch (_) {}
+        }
+        if (directThumbUrl) return directThumbUrl;
+
+        const profilePicApi = window.Store.ProfilePic || {};
+        const methodNames = [
+          'requestProfilePicFromServer',
+          'profilePicFind',
+          'find',
+          'findProfilePic',
+          'findFirst'
+        ];
+
+        for (const methodName of methodNames) {
+          const fn = profilePicApi?.[methodName];
+          if (typeof fn !== 'function') continue;
+          try {
+            const argCandidates = [wid, cid];
+            for (const arg of argCandidates) {
+              const result = await fn.call(profilePicApi, arg);
+              const url = toUrl(result);
+              if (url) return url;
+            }
+          } catch (_) {}
+        }
+
+        return null;
       } catch (e) { return null; }
     }, lookupId).catch(() => null);
 
-    if (base64Data) {
-      avatarUrlCache[id] = { url: base64Data, timestamp: now };
+    if (fallbackValue) {
+      avatarUrlCache[id] = { url: fallbackValue, timestamp: now };
+      if (AVATAR_DEBUG_ENABLED) {
+        const mode = String(fallbackValue).startsWith('data:image') ? 'fallback_base64_success' : 'fallback_url_success';
+        console.log(`[avatar-debug] ${id} ${mode}`);
+      }
     }
-    return base64Data;
+    if (AVATAR_DEBUG_ENABLED && !fallbackValue) console.log(`[avatar-debug] ${id} fallback_empty`);
+    return fallbackValue;
   } catch (err) {
+    if (AVATAR_DEBUG_ENABLED) console.log(`[avatar-debug] ${id} error=${err?.message || 'unknown'}`);
     return null;
   }
 };

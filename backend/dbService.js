@@ -162,6 +162,12 @@ for (const sql of migrations) {
   try { db.exec(sql); } catch (_) { /* column already exists — ignore */ }
 }
 
+// 🗂️  Indexes for fast lookups (IF NOT EXISTS is safe to re-run)
+db.exec(`
+  CREATE INDEX IF NOT EXISTS idx_messages_chat_ts ON messages (chat_id, timestamp DESC);
+  CREATE INDEX IF NOT EXISTS idx_chat_cache_ts    ON chat_cache (timestamp DESC);
+`);
+
 const DEFAULT_ADMIN_USERS = [
   { username: 'tarun.admin', name: 'Tarun', role: 'admin', phone: '919800000001', password: 'Tarun@123' },
   { username: 'lalita.admin', name: 'Lalita', role: 'admin', phone: '919800000002', password: 'Lalita@123' },
@@ -392,8 +398,17 @@ const getCachedChatsPage = (options = {}) => {
   };
 };
 
-const getRecentCachedChats = (limit = 50) => {
-  const safeLimit = Math.min(200, Math.max(1, Number(limit) || 50));
+const getRecentCachedChats = (limit) => {
+  const hasLimit = Number.isFinite(Number(limit)) && Number(limit) > 0;
+  if (!hasLimit) {
+    return db.prepare(`
+      SELECT *
+      FROM chat_cache
+      ORDER BY timestamp DESC, updated_at DESC
+    `).all().map(normalizeChatCacheRow);
+  }
+
+  const safeLimit = Math.min(200, Math.max(1, Number(limit)));
   return db.prepare(`
     SELECT *
     FROM chat_cache
@@ -402,17 +417,26 @@ const getRecentCachedChats = (limit = 50) => {
   `).all(safeLimit).map(normalizeChatCacheRow);
 };
 
+const _stmtHasMessages = db.prepare('SELECT 1 as exists_flag FROM messages WHERE chat_id = ? LIMIT 1');
+
+const hasMessagesForChat = (chatId) => {
+  if (!chatId) return false;
+  return !!_stmtHasMessages.get(chatId);
+};
+
+const _stmtMessagesPage = db.prepare(`
+  SELECT id, chat_id, body, from_me, is_agent, timestamp, status
+  FROM messages
+  WHERE chat_id = ?
+  ORDER BY timestamp DESC, id DESC
+  LIMIT ? OFFSET ?
+`);
+
 const getMessagesPage = (chatId, options = {}) => {
   const safeLimit = Math.min(200, Math.max(1, Number(options.limit) || 40));
   const safeBefore = Math.max(0, Number(options.before) || 0);
 
-  const rows = db.prepare(`
-    SELECT id, chat_id, body, from_me, is_agent, timestamp, status
-    FROM messages
-    WHERE chat_id = ?
-    ORDER BY timestamp DESC
-    LIMIT ? OFFSET ?
-  `).all(chatId, safeLimit, safeBefore);
+  const rows = _stmtMessagesPage.all(chatId, safeLimit, safeBefore);
 
   const mapped = rows
     .map((row) => ({
@@ -427,7 +451,11 @@ const getMessagesPage = (chatId, options = {}) => {
       hasMedia: false,
       summary: row.body || ''
     }))
-    .sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
+    .sort((a, b) => {
+      const tsDiff = (a.timestamp || 0) - (b.timestamp || 0);
+      if (tsDiff !== 0) return tsDiff;
+      return String(a.id || '').localeCompare(String(b.id || ''));
+    });
 
   return {
     messages: mapped,
@@ -769,6 +797,7 @@ module.exports = {
   getCachedChats,
   getCachedChatsPage,
   getRecentCachedChats,
+  hasMessagesForChat,
   getMessagesPage,
   updateStatus,
   getTicket,
